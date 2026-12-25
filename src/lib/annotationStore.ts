@@ -40,10 +40,11 @@ export function saveAnnotation(
 		.then(() => db.annotations.put(record).then(() => undefined));
 	queues.set(id, write);
 	pending.add(write);
-	void write.finally(() => {
+	const cleanup = () => {
 		pending.delete(write);
 		if (queues.get(id) === write) queues.delete(id);
-	});
+	};
+	void write.then(cleanup, cleanup);
 	return write;
 }
 

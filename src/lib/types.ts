@@ -12,6 +12,7 @@ export interface ScoreItem {
 	id: string;
 	contentHash?: string;
 	annotationLayers?: AnnotationLayer[];
+	rehearsalMarks?: { name: string; page: number }[];
 	workId?: string;
 	workTitle?: string;
 	edition?: string;

@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { foldSearchText } from './searchText';
+	import { hoverHints } from './hoverHints';
 	import { renderMusicGlyph, musicFont } from './musicSymbols';
 	import { handwritingImage, recognizeHandwriting } from './handwriting';
 	import { prepareRecognition } from './recognition/client';
@@ -92,6 +94,8 @@
 		try {
 			await flushPendingAnnotations();
 			await action();
+		} catch (error) {
+			reportInkSaveError(error);
 		} finally {
 			switchingScore = false;
 		}
@@ -135,6 +139,25 @@
 	let openedPdf: Awaited<ReturnType<typeof openPdfSource>> | null = null;
 	let page = $state(1);
 	let pageInput = $state('1');
+	let seekOpen = $state(false);
+	let seekPreview = $state<number | null>(null);
+	let seekButton = $state<HTMLButtonElement>();
+	let seekSlider = $state<HTMLInputElement>();
+
+	function closeSeek(restoreFocus = true) {
+		seekOpen = false;
+		seekPreview = null;
+		if (restoreFocus) seekButton?.focus();
+	}
+	async function toggleSeek() {
+		if (seekOpen) {
+			closeSeek();
+			return;
+		}
+		seekOpen = true;
+		await tick();
+		seekSlider?.focus();
+	}
 	let zoom = $state(1);
 	let fit = $state<Fit>('page');
 	let dual = $state(false);
@@ -168,6 +191,37 @@
 	let searchOpen = $state(false);
 	let searchText = $state('');
 	let searchStatus = $state('');
+	let searchRequest = 0;
+	const pdfText = new Map<number, string>();
+	let previousJump = $state<number | null>(null);
+	let rehearsalMarks = $state<NonNullable<ScoreItem['rehearsalMarks']>>([]);
+	let markName = $state('');
+	let markError = $state('');
+	let savingMark = $state(false);
+	async function updateMarks(remove?: number) {
+		if (savingMark || !pdf) return;
+		const name = markName.trim();
+		if (remove === undefined && !name) return;
+		if (remove === undefined && rehearsalMarks.some((mark) => mark.name.toLowerCase() === name.toLowerCase())) {
+			markError = 'A rehearsal mark already uses that name.';
+			return;
+		}
+		const next = remove === undefined
+			? [...$state.snapshot(rehearsalMarks), { name, page }]
+			: $state.snapshot(rehearsalMarks).filter((_, index) => index !== remove);
+		savingMark = true;
+		markError = '';
+		try {
+			if (!(await db.scores.update(score.id, { rehearsalMarks: next })))
+				throw Error('Score was removed');
+			rehearsalMarks = next;
+			markName = '';
+		} catch {
+			markError = 'Could not save rehearsal marks.';
+		} finally {
+			savingMark = false;
+		}
+	}
 	let settingsOpen = $state(false);
 	let bookmarked = $state(false);
 	let annotationsVisible = $state(true);
@@ -354,11 +408,21 @@
 	let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 	let prefetchTimer: ReturnType<typeof setTimeout> | undefined;
 	let saveTimers = new Map<number, ReturnType<typeof setTimeout>>();
+	const dirtyInk = new Map<number, number>();
+	let inkRevision = 0;
+	let inkSaveError = $state(false);
+	function reportInkSaveError(error: unknown) {
+		inkSaveError = true;
+		console.error('Annotation save failed', error);
+	}
 	let drawing: {
 		page: number;
 		canvas: HTMLCanvasElement;
 		pointerId: number;
 		stroke?: Stroke;
+		rect?: DOMRect;
+		eraseBefore?: Snapshot;
+		changed?: boolean;
 		raf?: number;
 	} | null = null;
 	/** True while a stroke/erase is in progress — palette steps aside. */
@@ -370,30 +434,11 @@
 
 	async function flushPendingAnnotations() {
 		cancelHandwriting();
-		// Cancel any debounced timers and force-write those pages first.
-		const pendingPages = [...saveTimers.keys()];
-		for (const number of pendingPages) {
-			const timer = saveTimers.get(number);
-			if (timer) clearTimeout(timer);
-			saveTimers.delete(number);
-			await saveAnnotations(number);
-		}
-		// Also persist any page that already has annotation data in memory,
-		// so a close that races the debounce cannot drop work.
-		const known = new Set<number>([
-			...Object.keys(strokes).map(Number),
-			...Object.keys(stamps).map(Number),
-			...Object.keys(notes).map(Number)
-		]);
-		for (const number of known) {
-			if (pendingPages.includes(number)) continue;
-			const hasData =
-				(strokes[number]?.length ?? 0) > 0 ||
-				(stamps[number]?.length ?? 0) > 0 ||
-				(notes[number]?.length ?? 0) > 0;
-			if (hasData) await saveAnnotations(number);
-		}
+		for (const timer of saveTimers.values()) clearTimeout(timer);
+		saveTimers.clear();
 		await flushAnnotationSaves();
+		await Promise.all([...dirtyInk.keys()].map(saveAnnotations));
+		inkSaveError = false;
 		await layerWrites;
 	}
 
@@ -536,13 +581,26 @@
 			else void releaseWakeLock();
 		};
 		document.addEventListener('visibilitychange', onVisibility);
+		const dismissSeek = (event: PointerEvent) => {
+			if (seekOpen && event.target instanceof Element && !event.target.closest('.page-controls'))
+				closeSeek(false);
+		};
+		window.addEventListener('pointerdown', dismissSeek, true);
 		const key = (event: KeyboardEvent) => {
+			if (event.defaultPrevented) return;
+			if (event.target instanceof Element && event.target.closest('button, a') &&
+				(event.key === ' ' || event.key === 'Enter')) return;
 			if (settingsOpen) return;
 			if (textEditor) {
 				if (event.key === 'Escape') {
 					event.preventDefault();
 					cancelText();
 				}
+				return;
+			}
+			if (event.key === 'Escape' && seekOpen) {
+				event.preventDefault();
+				closeSeek();
 				return;
 			}
 			if (event.key === 'Escape' && (practicePanel || layersOpen)) {
@@ -568,6 +626,9 @@
 			} else if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
 				event.preventDefault();
 				if (!dual || !event.repeat) previous();
+			} else if (pdf && (event.key === 'Home' || event.key === 'End')) {
+				event.preventDefault();
+				navigateToPage(event.key === 'Home' ? 1 : pdf.numPages);
 			} else if (event.key === '+' || event.key === '=') setZoom(zoom + 0.08);
 			else if (event.key === '-') setZoom(zoom - 0.08);
 			else if (event.key.toLowerCase() === 'f') {
@@ -645,7 +706,7 @@
 			gestureHost.addEventListener('touchcancel', onPinchTouchEnd, pinchOpts);
 		}
 		const onPageHide = () => {
-			void flushPendingAnnotations();
+			void flushPendingAnnotations().catch(reportInkSaveError);
 		};
 		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('pointerup', onWorkspacePointerUp, true);
@@ -660,6 +721,7 @@
 			window.removeEventListener('pagehide', onPageHide);
 			window.removeEventListener('pointerup', onWorkspacePointerUp, true);
 			window.removeEventListener('pointercancel', onWorkspacePointerUp, true);
+			window.removeEventListener('pointerdown', dismissSeek, true);
 			window.removeEventListener('blur', cancelViewGesture);
 			window.removeEventListener('mouseup', onWindowMouseUp, true);
 			document.removeEventListener('visibilitychange', cancelViewGesture);
@@ -681,7 +743,7 @@
 			cancelRender();
 			void releaseWakeLock();
 			// Flush annotations before marking closed / tearing down canvases.
-			void flushPendingAnnotations().finally(() => {
+			void flushPendingAnnotations().catch(reportInkSaveError).finally(() => {
 				closed = true;
 				releaseCanvases();
 				if (document.fullscreenElement)
@@ -725,6 +787,7 @@
 			}
 			pdf = opened.document;
 			openedPdf = opened;
+			rehearsalMarks = storedScore?.rehearsalMarks ?? [];
 			if (page > pdf.numPages) {
 				page = 1;
 				pageInput = '1';
@@ -757,6 +820,8 @@
 	}
 
 	async function destroyDocument() {
+		searchRequest++;
+		pdfText.clear();
 		generation++;
 		queuedTurns.length = 0;
 		pageTransition = false;
@@ -781,8 +846,13 @@
 	}
 
 	async function leave() {
+		try {
+			await flushPendingAnnotations();
+		} catch (error) {
+			reportInkSaveError(error);
+			return;
+		}
 		await releaseWakeLock();
-		await flushPendingAnnotations();
 		closed = true;
 		if (document.fullscreenElement) {
 			try {
@@ -933,6 +1003,7 @@
 
 		const pending = pendingPages.get(key);
 		if (pending) {
+			if (priority === 'interactive') pending.task.promote?.();
 			const bmp = await pending.promise;
 			const viewport = pdfPage.getViewport({ scale: layoutScale });
 			return bmp
@@ -980,6 +1051,9 @@
 					}),
 				cancel() {
 					controller.abort();
+				},
+				promote() {
+					pdf?.promoteRender?.(controller.signal);
 				}
 			};
 		} else {
@@ -1028,6 +1102,8 @@
 		return promise;
 	}
 
+	const paintedRaster = new WeakMap<HTMLCanvasElement, WeakRef<NonNullable<PageBitmap['offscreen']>>>();
+
 	function commitPageBitmaps(bitmaps: PageBitmap[]) {
 		// Single synchronous turn: swap every page. Layout CSS size is zoom-independent,
 		// so this never shifts the view — only sharpness updates.
@@ -1036,16 +1112,20 @@
 			const inkCanvas = index === 0 ? leftInk : rightInk;
 			if (!pdfCanvas || !inkCanvas) continue;
 
-			if (pdfCanvas.width !== bmp.canvasW) pdfCanvas.width = bmp.canvasW;
-			if (pdfCanvas.height !== bmp.canvasH) pdfCanvas.height = bmp.canvasH;
+			const needsCopy = pdfCanvas.width !== bmp.canvasW || pdfCanvas.height !== bmp.canvasH ||
+				paintedRaster.get(pdfCanvas)?.deref() !== bmp.offscreen;
 			pdfCanvas.style.width = `${bmp.widthPx}px`;
 			pdfCanvas.style.height = `${bmp.heightPx}px`;
-			const displayCtx = pdfCanvas.getContext('2d', { alpha: false });
-			if (!displayCtx) continue;
-			displayCtx.setTransform(1, 0, 0, 1, 0, 0);
-			if (bmp.offscreen instanceof ImageData)
-				displayCtx.putImageData(bmp.offscreen, 0, 0);
-			else displayCtx.drawImage(bmp.offscreen, 0, 0);
+			if (needsCopy && bmp.offscreen) {
+				if (pdfCanvas.width !== bmp.canvasW) pdfCanvas.width = bmp.canvasW;
+				if (pdfCanvas.height !== bmp.canvasH) pdfCanvas.height = bmp.canvasH;
+				const displayCtx = pdfCanvas.getContext('2d', { alpha: false });
+				if (!displayCtx) continue;
+				displayCtx.setTransform(1, 0, 0, 1, 0, 0);
+				if (bmp.offscreen instanceof ImageData) displayCtx.putImageData(bmp.offscreen, 0, 0);
+				else displayCtx.drawImage(bmp.offscreen, 0, 0);
+				if (typeof WeakRef !== 'undefined') paintedRaster.set(pdfCanvas, new WeakRef(bmp.offscreen));
+			}
 
 			if (inkCanvas.width !== bmp.canvasW) inkCanvas.width = bmp.canvasW;
 			if (inkCanvas.height !== bmp.canvasH) inkCanvas.height = bmp.canvasH;
@@ -1136,7 +1216,8 @@
 						current !== generation ||
 						zoomPending !== null ||
 						pinch ||
-						panDrag
+						drawing ||
+						panDrag || panRaf || panMomentumRaf
 					)
 						return;
 					try {
@@ -1150,8 +1231,7 @@
 		}, 40);
 	}
 
-	function position(event: PointerEvent, canvas: HTMLCanvasElement): Point {
-		const rect = canvas.getBoundingClientRect();
+	function position(event: PointerEvent, canvas: HTMLCanvasElement, rect = canvas.getBoundingClientRect()): Point {
 		return {
 			x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
 			y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
@@ -1470,9 +1550,12 @@
 			return;
 		}
 		if (tool === 'eraser') {
-			drawing = { page: number, canvas, pointerId: event.pointerId };
+			drawing = { page: number, canvas, pointerId: event.pointerId, eraseBefore: {
+				strokes: strokes[number] ?? [], stamps: stamps[number] ?? [], notes: notes[number] ?? []
+			} };
 			isDrawing = true;
-			erase(point, number, canvas, false);
+			drawing.changed = erase(point, number, canvas, false);
+			if (drawing.changed) redraw(number, canvas);
 			return;
 		}
 		const stroke: Stroke = {
@@ -1485,8 +1568,7 @@
 			points: [point]
 		};
 		ensureHistory(number);
-		strokes[number] = [...(strokes[number] || []), stroke];
-		drawing = { page: number, canvas, pointerId: event.pointerId, stroke };
+		drawing = { page: number, canvas, pointerId: event.pointerId, stroke, rect: canvas.getBoundingClientRect() };
 		isDrawing = true;
 		redraw(number, canvas);
 	}
@@ -1634,23 +1716,17 @@
 		const coalesced = event.getCoalescedEvents?.();
 		for (const pointEvent of coalesced?.length ? coalesced : [event]) {
 			if (drawing.stroke) {
-				const stroke = (strokes[drawing.page] || []).find(
-					(item) => item.id === drawing?.stroke?.id
-				);
-				if (stroke) {
-					const point = position(pointEvent, drawing.canvas);
-					stroke.points =
-						stroke.kind === 'line' || stroke.kind === 'arrow'
-							? [stroke.points[0], point]
-							: [...stroke.points, point];
-				}
+				const stroke = drawing.stroke;
+				const point = position(pointEvent, drawing.canvas, drawing.rect);
+				if (stroke.kind === 'line' || stroke.kind === 'arrow') stroke.points[1] = point;
+				else stroke.points.push(point);
 			} else
-				erase(
+				drawing.changed = erase(
 					position(pointEvent, drawing.canvas),
 					drawing.page,
 					drawing.canvas,
 					false
-				);
+				) || drawing.changed;
 		}
 		if (!drawing.raf)
 			drawing.raf = requestAnimationFrame(() => {
@@ -1686,11 +1762,10 @@
 		if (!drawing) return;
 		const active = drawing;
 		if (active.stroke && event.type !== 'pointercancel') {
-			const stroke = (strokes[active.page] || []).find(
-				(s) => s.id === active.stroke?.id
-			);
-			if (stroke)
-				stroke.points = [...stroke.points, position(event, active.canvas)];
+			const point = position(event, active.canvas, active.rect);
+			if (active.stroke.kind === 'line' || active.stroke.kind === 'arrow') active.stroke.points[1] = point;
+			else active.stroke.points.push(point);
+			strokes[active.page] = [...(strokes[active.page] || []), active.stroke];
 		}
 		if (active.raf) cancelAnimationFrame(active.raf);
 		drawing = null;
@@ -1698,8 +1773,9 @@
 		try {
 			active.canvas.releasePointerCapture(active.pointerId);
 		} catch {}
+		if (event.type === 'pointercancel') restoreErased(active);
+		else if (active.stroke || active.changed) checkpoint(active.page);
 		redraw(active.page, active.canvas);
-		checkpoint(active.page);
 		if (
 			tool === 'handwriting' &&
 			active.stroke &&
@@ -1775,9 +1851,10 @@
 			changed = true;
 		}
 		if (changed) {
-			if (canvas) redraw(number, canvas);
+			if (canvas && save) redraw(number, canvas);
 			if (save) checkpoint(number);
 		}
+		return changed;
 	}
 
 	function redraw(number: number, canvas: HTMLCanvasElement | null) {
@@ -1796,6 +1873,8 @@
 				(m) => (m.layerId || 'default') === layer.id
 			))
 				drawStroke(context, stroke, canvas);
+			if (drawing?.page === number && drawing.stroke?.layerId === layer.id)
+				drawStroke(context, drawing.stroke, canvas);
 			context.save();
 			context.textAlign = 'center';
 			context.textBaseline = 'middle';
@@ -1844,13 +1923,16 @@
 		}
 	}
 
+	const inkPaths = new WeakMap<Stroke, { width: number; height: number; path: Path2D }>();
+
 	function drawStroke(
 		context: CanvasRenderingContext2D,
 		stroke: Stroke,
 		canvas: HTMLCanvasElement
 	) {
 		if (!stroke.points.length) return;
-		const points = stroke.points.map((p) => pointToCanvas(p, canvas));
+		const width = canvas.clientWidth;
+		const height = canvas.clientHeight;
 		context.save();
 		context.strokeStyle = stroke.color;
 		context.fillStyle = stroke.color;
@@ -1859,8 +1941,8 @@
 		context.lineJoin = 'round';
 		if (stroke.tool === 'highlighter') context.globalAlpha = 0.28;
 		if (stroke.kind === 'line' || stroke.kind === 'arrow') {
-			const a = points[0];
-			const b = points[points.length - 1];
+			const a = pointToCanvas(stroke.points[0], canvas);
+			const b = pointToCanvas(stroke.points[stroke.points.length - 1], canvas);
 			context.beginPath();
 			context.moveTo(a.x, a.y);
 			context.lineTo(b.x, b.y);
@@ -1882,11 +1964,18 @@
 				context.fill();
 			}
 		} else {
-			context.beginPath();
-			context.moveTo(points[0].x, points[0].y);
-			for (let i = 1; i < points.length; i++)
-				context.lineTo(points[i].x, points[i].y);
-			context.stroke();
+			const cached = inkPaths.get(stroke);
+			let path = cached?.width === width && cached.height === height ? cached.path : undefined;
+			if (!path) {
+				path = new Path2D();
+				const first = stroke.points[0];
+				path.moveTo(first.x * width, first.y * height);
+				if (stroke.points.every((point) => point.x === first.x && point.y === first.y))
+					path.lineTo(first.x * width + 0.01, first.y * height);
+				else for (const point of stroke.points) path.lineTo(point.x * width, point.y * height);
+				if (drawing?.stroke !== stroke) inkPaths.set(stroke, { width, height, path });
+			}
+			context.stroke(path);
 		}
 		context.restore();
 	}
@@ -1980,24 +2069,25 @@
 		}
 	}
 	function scheduleSave(number: number) {
+		dirtyInk.set(number, ++inkRevision);
 		const old = saveTimers.get(number);
 		if (old) clearTimeout(old);
 		saveTimers.set(
 			number,
 			setTimeout(() => {
 				saveTimers.delete(number);
-				void saveAnnotations(number).catch((error) =>
-					console.error('Annotation save failed', error)
-				);
+				void saveAnnotations(number).catch(reportInkSaveError);
 			}, 150)
 		);
 	}
 	async function saveAnnotations(number: number) {
+		const revision = dirtyInk.get(number);
 		await saveAnnotation(score.id, number, {
 			strokes: $state.snapshot(strokes[number] || []),
 			stamps: $state.snapshot(stamps[number] || []),
 			notes: $state.snapshot(notes[number] || [])
 		});
+		if (dirtyInk.get(number) === revision) dirtyInk.delete(number);
 	}
 
 	function persistPrefs() {
@@ -2065,7 +2155,7 @@
 		zoom = next;
 		visualScale = 1; // zoom is applied directly via CSS transform
 		clearTimeout(zoomTimer);
-		const delay = opts.immediate ? 0 : 240;
+		const delay = opts.immediate ? 0 : 120;
 		zoomTimer = setTimeout(() => void commitZoomRender(), delay);
 	}
 	async function commitZoomRender() {
@@ -2118,14 +2208,17 @@
 	}
 	function goToPage() {
 		if (!pdf) return;
-		navigateToPage(
-			Math.max(1, Math.min(pdf.numPages, Number.parseInt(pageInput, 10) || 1))
-		);
+		const number = Number(pageInput.trim());
+		navigateToPage(Number.isInteger(number) && pageInput.trim() ? number : page);
 	}
 	function navigateToPage(number: number, animate = false) {
+		if (!pdf) return;
+		number = Math.max(1, Math.min(pdf.numPages, number));
+		seekPreview = null;
 		pageInput = String(number);
-		if (number === page) return;
 		if (!animate) queuedTurns.length = 0;
+		if (number === page) return;
+		if (!animate) previousJump = page;
 		cancelHandwriting();
 		cancelViewGesture();
 		clearTimeout(zoomTimer);
@@ -2148,6 +2241,7 @@
 			redraw(number, number === visiblePages[0] ? leftInk : rightInk);
 	}
 	function toggleControls() {
+		if (seekOpen) closeSeek(false);
 		controls = !controls;
 		if (!controls) {
 			settingsOpen = false;
@@ -2158,6 +2252,7 @@
 		}
 	}
 	function enterReading() {
+		if (seekOpen) closeSeek(false);
 		reading = true;
 		controls = false;
 		settingsOpen = false;
@@ -2213,18 +2308,21 @@
 	function touchMidpoint(a: Touch, b: Touch) {
 		return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
 	}
+	function restoreErased(active: NonNullable<typeof drawing>) {
+		if (!active.eraseBefore) return;
+		strokes[active.page] = active.eraseBefore.strokes;
+		stamps[active.page] = active.eraseBefore.stamps;
+		notes[active.page] = active.eraseBefore.notes;
+	}
+
 	function cancelActiveStroke() {
 		cancelHandwriting();
 		if (drawing) {
 			const active = drawing;
-			if (active.raf) cancelAnimationFrame(active.raf);
-			if (active.stroke) {
-				strokes[active.page] = (strokes[active.page] || []).filter(
-					(s) => s.id !== active.stroke!.id
-				);
-				redraw(active.page, active.canvas);
-			}
 			drawing = null;
+			if (active.raf) cancelAnimationFrame(active.raf);
+			if (active.eraseBefore) restoreErased(active);
+			redraw(active.page, active.canvas);
 			isDrawing = false;
 			try {
 				active.canvas.releasePointerCapture(active.pointerId);
@@ -2469,10 +2567,10 @@
 	}
 
 	function onWheel(event: WheelEvent) {
-		flushPan();
 		event.preventDefault();
 		stopPanMomentum();
 		if (event.ctrlKey || event.metaKey) {
+			flushPan();
 			const pixelDelta =
 				event.deltaMode === 1
 					? event.deltaY * 16
@@ -2496,30 +2594,41 @@
 		cancelZoomAnimation();
 		stopPanMomentum();
 		const factor = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 40 : 1;
-		panX -= event.deltaX * factor;
-		panY -= event.deltaY * factor;
+		pendingPanX -= event.deltaX * factor;
+		pendingPanY -= event.deltaY * factor;
+		if (!panRaf) panRaf = requestAnimationFrame(flushPan);
 	}
-	async function searchPdf() {
-		if (!pdf || !searchText.trim()) return;
+	async function searchPdf(direction = 1) {
+		const document = pdf;
+		const needle = foldSearchText(searchText);
+		if (!document || !needle) return;
+		const request = ++searchRequest;
+		const initial = page;
 		searchStatus = 'Searching…';
-		const needle = searchText.trim().toLowerCase();
-		for (let number = 1; number <= pdf.numPages; number++) {
+		let hasText = false;
+		for (let offset = 1; offset <= document.numPages; offset++) {
+			const number = ((initial - 1 + direction * offset + document.numPages) % document.numPages) + 1;
+			let text = pdfText.get(number);
 			try {
-				const p = await pdf.getPage(number);
-				const content = await p.getTextContent();
-				const text = content.items
-					.map((item) => ('str' in item ? item.str : ''))
-					.join(' ')
-					.toLowerCase();
+				if (text === undefined) {
+					const leaf = await document.getPage(number);
+					text = foldSearchText((await leaf.getTextContent()).items.map((item) => item.str).join(' '));
+					if (request !== searchRequest || document !== pdf || !searchOpen || foldSearchText(searchText) !== needle) return;
+					pdfText.set(number, text);
+				}
+				hasText ||= Boolean(text);
 				if (text.includes(needle)) {
 					searchStatus = `Found on page ${number}`;
 					navigateToPage(number);
 					return;
 				}
-			} catch {}
+			} catch {
+				if (request !== searchRequest) return;
+			}
 		}
-		searchStatus = 'Not found';
+		searchStatus = hasText ? 'No matching pages' : 'No searchable text found';
 	}
+
 	function downloadScore() {
 		const href =
 			score.pdfUrl || (score.pdfBlob ? URL.createObjectURL(score.pdfBlob) : '');
@@ -2550,7 +2659,7 @@
 			<div class="topbar-left">
 				<button
 					class="icon-button"
-					title="Back to library"
+					title={$hoverHints ? 'Back to library' : undefined}
 					aria-label="Back to library"
 					onclick={() => void leave()}><ArrowLeft size={19} /></button>
 				<div class="score-title">
@@ -2563,56 +2672,114 @@
 						<button
 							class="icon-button"
 							aria-label="Previous score in list"
-							title="Previous score in list"
+							title={$hoverHints ? 'Previous score in list' : undefined}
 							disabled={!onPreviousScore || switchingScore}
 							onclick={() => void switchProgram(onPreviousScore)}
 							><ChevronLeft size={15} /></button
-						><span class="sequence-full" title={sequenceLabel}
+						><span class="sequence-full" title={$hoverHints ? (sequenceLabel) : undefined}
 							>{sequenceLabel}</span
-						><span class="sequence-short" title={sequenceLabel}
+						><span class="sequence-short" title={$hoverHints ? (sequenceLabel) : undefined}
 							>{sequenceLabel.split('·').at(-1)?.trim()}</span
 						><button
 							class="icon-button"
 							aria-label="Next score in list"
-							title="Next score in list"
+							title={$hoverHints ? 'Next score in list' : undefined}
 							disabled={!onNextScore || switchingScore}
 							onclick={() => void switchProgram(onNextScore)}
 							><ChevronRight size={15} /></button>
 					</div>{/if}
 			</div>
 			<div class="page-controls">
+				<button class="icon-button endpoint" aria-label="First page" disabled={!pdf || page === 1}
+					onclick={() => navigateToPage(1)}>⇤</button>
 				<button
 					class="icon-button"
-					title="Previous page"
+					title={$hoverHints ? 'Previous page' : undefined}
 					aria-label="Previous page"
 					onclick={previous}
 					disabled={!canGoPrevious}><ChevronLeft size={19} /></button>
 				<input
+					class="page-number"
 					aria-label="Page number"
+					inputmode="numeric"
 					bind:value={pageInput}
 					onkeydown={(e) => e.key === 'Enter' && goToPage()}
 					onblur={goToPage} />
-				<span>/ {pdf?.numPages ?? score.totalPages}</span>
+				<button
+					class="seek-toggle"
+					type="button"
+					bind:this={seekButton}
+					aria-label="Seek through score"
+					aria-expanded={seekOpen}
+					aria-controls="score-seek-panel"
+					title={$hoverHints ? 'Seek through score' : undefined}
+					disabled={!pdf || pdf.numPages <= 1}
+					onclick={() => void toggleSeek()}>/ {pdf?.numPages ?? score.totalPages}</button>
+				{#if seekOpen && pdf}
+					<div id="score-seek-panel" class="seek-panel" role="group" aria-label="Jump to page">
+						{#if previousJump !== null}
+							<button class="text-button" onclick={() => { if (previousJump !== null) navigateToPage(previousJump); closeSeek(); }}>Back to page {previousJump}</button>
+						{/if}
+						<div class="seek-actions">
+							<button type="button" onclick={() => { navigateToPage(1); closeSeek(); }}>First page</button>
+							<span>Page {seekPreview ?? page} of {pdf.numPages}</span>
+							<button type="button" onclick={() => { navigateToPage(pdf!.numPages); closeSeek(); }}>Last page</button>
+						</div>
+						<input
+							type="range"
+							aria-label="Seek to page"
+							aria-valuetext={`Page ${seekPreview ?? page} of ${pdf.numPages}`}
+							bind:this={seekSlider}
+							min={1}
+							max={pdf.numPages}
+							value={seekPreview ?? page}
+							oninput={(event) => (seekPreview = event.currentTarget.valueAsNumber)}
+							onpointercancel={() => closeSeek()}
+							onkeydown={(event) => {
+								if (event.key === 'Enter') {
+									event.preventDefault();
+									if (seekPreview !== null) navigateToPage(seekPreview);
+									closeSeek();
+								}
+							}}
+							onchange={(event) => { if (seekOpen) navigateToPage(event.currentTarget.valueAsNumber); }} />
+						<form class="rehearsal-mark-form" onsubmit={(event) => { event.preventDefault(); void updateMarks(); }}>
+							<input aria-label="Rehearsal mark name" placeholder="Name this page" bind:value={markName} maxlength="80" />
+							<button type="submit" class="text-button" disabled={savingMark || !markName.trim()}>Add mark</button>
+						</form>
+						{#each rehearsalMarks as mark, index}
+							<div class="seek-actions">
+								<button type="button" disabled={mark.page > pdf.numPages}
+									onclick={() => { navigateToPage(mark.page); closeSeek(); }}>{mark.name} · {mark.page}</button>
+								<button type="button" disabled={savingMark} aria-label={`Remove rehearsal mark ${mark.name}`}
+									onclick={() => void updateMarks(index)}>×</button>
+							</div>
+						{/each}
+						{#if markError}<p role="alert">{markError}</p>{/if}
+					</div>
+				{/if}
 				<button
 					class="icon-button"
-					title="Next page"
+					title={$hoverHints ? 'Next page' : undefined}
 					aria-label="Next page"
 					onclick={next}
 					disabled={!canGoNext}
 					><ChevronRight size={19} /></button>
+				<button class="icon-button endpoint" aria-label="Last page" disabled={!pdf || page === pdf.numPages}
+					onclick={() => { if (pdf) navigateToPage(pdf.numPages); }}>⇥</button>
 			</div>
 			<div class="topbar-right" role="toolbar" aria-label="Score tools">
 				<button
 					class="icon-button"
 					class:active={controls}
-					title="Annotate (P)"
+					title={$hoverHints ? 'Annotate (P)' : undefined}
 					aria-label="Annotation tools"
 					aria-pressed={controls}
 					onclick={toggleControls}><Pencil size={18} /></button>
 				<button
 					class="icon-button"
 					class:active={layersOpen}
-					title="Annotation layers"
+					title={$hoverHints ? 'Annotation layers' : undefined}
 					aria-label="Annotation layers"
 					aria-expanded={layersOpen}
 					onclick={() => {
@@ -2625,7 +2792,7 @@
 					class="icon-button tool-indicator"
 					class:active={practicePanel === 'metronome'}
 					class:running={practiceState.metronome}
-					title="Metronome"
+					title={$hoverHints ? 'Metronome' : undefined}
 					aria-label="Metronome"
 					aria-expanded={practicePanel === 'metronome'}
 					onclick={() => togglePractice('metronome')}
@@ -2635,7 +2802,7 @@
 					class="icon-button tool-indicator"
 					class:active={practicePanel === 'tuner'}
 					class:running={practiceState.tuner}
-					title="Tuner"
+					title={$hoverHints ? 'Tuner' : undefined}
 					aria-label="Tuner"
 					aria-expanded={practicePanel === 'tuner'}
 					onclick={() => togglePractice('tuner')}
@@ -2645,7 +2812,7 @@
 				<button
 					class="icon-button"
 					class:active={searchOpen}
-					title="Find in score"
+					title={$hoverHints ? 'Find in score' : undefined}
 					aria-label="Find in score"
 					aria-expanded={searchOpen}
 					onclick={() => {
@@ -2656,14 +2823,14 @@
 				<button
 					class="icon-button"
 					class:active={bookmarked}
-					title={bookmarked ? 'Remove bookmark' : 'Bookmark score'}
+					title={$hoverHints ? (bookmarked ? 'Remove bookmark' : 'Bookmark score') : undefined}
 					aria-label={bookmarked ? 'Remove bookmark' : 'Bookmark score'}
 					onclick={toggleBookmark}
 					>{#if bookmarked}<BookmarkCheck size={18} />{:else}<Bookmark
 							size={18} />{/if}</button>
 				<button
 					class="icon-button"
-					title="Hide interface (F)"
+					title={$hoverHints ? 'Hide interface (F)' : undefined}
 					aria-label="Hide interface"
 					onclick={enterReading}><PanelTopClose size={18} /></button>
 			</div>
@@ -2671,7 +2838,7 @@
 	{:else}
 		<button
 			class="reading-exit"
-			title="Show interface (F)"
+			title={$hoverHints ? 'Show interface (F)' : undefined}
 			aria-label="Show interface"
 			onclick={exitReading}><PanelTopOpen size={18} /></button>
 	{/if}
@@ -2680,12 +2847,12 @@
 		<footer class="bottombar" aria-label="View controls">
 			<button
 				class="icon-button"
-				title="Zoom out"
+				title={$hoverHints ? 'Zoom out' : undefined}
 				aria-label="Zoom out"
 				onclick={() => setZoom(zoom - 0.08)}><ZoomOut size={17} /></button>
 			<button
 				class="zoom-reset"
-				title="Reset zoom"
+				title={$hoverHints ? 'Reset zoom' : undefined}
 				aria-label="Reset zoom to 100%"
 				onclick={() => {
 					needsCenter = true;
@@ -2693,26 +2860,26 @@
 				}}>{Math.round(zoom * 100)}<span>%</span></button>
 			<button
 				class="icon-button"
-				title="Zoom in"
+				title={$hoverHints ? 'Zoom in' : undefined}
 				aria-label="Zoom in"
 				onclick={() => setZoom(zoom + 0.08)}><ZoomIn size={17} /></button>
 			<span class="toolbar-divider"></span>
 			<button
 				class="icon-button"
 				class:active={fit === 'page'}
-				title="Fit entire page"
+				title={$hoverHints ? 'Fit entire page' : undefined}
 				aria-label="Fit entire page"
 				onclick={() => setFit('page')}><Scan size={17} /></button>
 			<button
 				class="icon-button"
 				class:active={fit === 'width'}
-				title="Fit page width"
+				title={$hoverHints ? 'Fit page width' : undefined}
 				aria-label="Fit page width"
 				onclick={() => setFit('width')}><StretchHorizontal size={18} /></button>
 			<button
 				class="icon-button"
 				class:active={dual}
-				title={dual ? 'Switch to single page' : 'Switch to two pages'}
+				title={$hoverHints ? (dual ? 'Switch to single page' : 'Switch to two pages') : undefined}
 				aria-label={dual ? 'Switch to single page' : 'Switch to two pages'}
 				onclick={() => {
 					autoLayout = false;
@@ -2723,7 +2890,7 @@
 			<span class="toolbar-divider"></span>
 			<button
 				class="icon-button"
-				title={annotationsVisible ? 'Hide annotations' : 'Show annotations'}
+				title={$hoverHints ? (annotationsVisible ? 'Hide annotations' : 'Show annotations') : undefined}
 				aria-label={annotationsVisible
 					? 'Hide annotations'
 					: 'Show annotations'}
@@ -2733,14 +2900,14 @@
 						size={17} />{/if}</button>
 			<button
 				class="icon-button"
-				title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+				title={$hoverHints ? (isFullscreen ? 'Exit fullscreen' : 'Fullscreen') : undefined}
 				aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
 				onclick={toggleFullScreen}
 				>{#if isFullscreen}<Minimize2 size={17} />{:else}<Maximize2
 						size={17} />{/if}</button>
 			<button
 				class="icon-button"
-				title="Viewer settings"
+				title={$hoverHints ? 'Viewer settings' : undefined}
 				aria-label="Viewer settings"
 				onclick={() => (settingsOpen = !settingsOpen)}
 				><Settings2 size={17} /></button>
@@ -2772,12 +2939,19 @@
 			onClose={() => (practicePanel = null)}
 			onStateChange={(state) => (practiceState = state)} />
 	</div>
+	{#if inkSaveError}
+		<div class="ink-save-alert" role="alert">
+			Annotations could not be saved.
+			<button class="text-button" onclick={() => void flushPendingAnnotations().catch(reportInkSaveError)}>Retry</button>
+		</div>
+	{/if}
 	{#if searchOpen && !reading}<div class="search-panel">
 			<Search size={17} /><input
 				bind:value={searchText}
 				placeholder="Find text in this score…"
 				onkeydown={(e) => e.key === 'Enter' && searchPdf()} />
-			<button class="text-button" onclick={searchPdf}>Find</button>
+			<button class="text-button" onclick={() => searchPdf(-1)}>Previous</button>
+			<button class="text-button" onclick={() => searchPdf()}>Next</button>
 			<span>{searchStatus}</span>
 			<button
 				class="icon-button"
@@ -2894,9 +3068,9 @@
 			<button
 				type="button"
 				class="text-editor-save"
-				title="Save"
+				title={$hoverHints ? 'Save' : undefined}
 				onclick={commitText}><Check size={15} /></button>
-			<button type="button" title="Cancel" onclick={cancelText}
+			<button type="button" title={$hoverHints ? 'Cancel' : undefined} onclick={cancelText}
 				><X size={15} /></button>
 		</div>
 	{/if}
@@ -2909,7 +3083,7 @@
 			<aside class="tool-rail" aria-label="Annotation tools">
 				<span
 					class="layer-chip"
-					title={layers.find((l) => l.id === activeLayer)?.name}
+					title={$hoverHints ? (layers.find((l) => l.id === activeLayer)?.name) : undefined}
 					>{layers.find((l) => l.id === activeLayer)?.name}</span
 				>{#if !layers.some((l) => l.id === activeLayer && l.visible)}<span
 						class="layer-chip">Hidden layer</span
@@ -2920,7 +3094,7 @@
 						class="rail-btn"
 						class:active={tool === 'handwriting'}
 						data-tool="handwriting"
-						title="Handwriting: automatically convert symbols and text"
+						title={$hoverHints ? 'Handwriting: automatically convert symbols and text' : undefined}
 						aria-label="Handwriting"
 						onclick={() => choose('handwriting')}>
 						<PenLine size={18} />
@@ -2930,7 +3104,7 @@
 						class:active={tool === 'pen'}
 						class="rail-btn"
 						data-tool="pen"
-						title="Pen (P)"
+						title={$hoverHints ? 'Pen (P)' : undefined}
 						aria-label="Pen"
 						onclick={() => choose('pen')}><PenTool size={18} /></button>
 					<button
@@ -2938,7 +3112,7 @@
 						class:active={tool === 'highlighter'}
 						class="rail-btn"
 						data-tool="highlighter"
-						title="Highlighter (H)"
+						title={$hoverHints ? 'Highlighter (H)' : undefined}
 						aria-label="Highlighter"
 						onclick={() => choose('highlighter')}
 						><Highlighter size={18} /></button>
@@ -2947,7 +3121,7 @@
 						class:active={tool === 'line'}
 						class="rail-btn"
 						data-tool="line"
-						title="Line"
+						title={$hoverHints ? 'Line' : undefined}
 						aria-label="Line"
 						onclick={() => choose('line')}><Minus size={18} /></button>
 					<button
@@ -2955,7 +3129,7 @@
 						class:active={tool === 'arrow'}
 						class="rail-btn"
 						data-tool="arrow"
-						title="Arrow"
+						title={$hoverHints ? 'Arrow' : undefined}
 						aria-label="Arrow"
 						onclick={() => choose('arrow')}><ArrowUpRight size={18} /></button>
 					<button
@@ -2963,7 +3137,7 @@
 						class:active={tool === 'eraser'}
 						class="rail-btn"
 						data-tool="eraser"
-						title="Eraser (E)"
+						title={$hoverHints ? 'Eraser (E)' : undefined}
 						aria-label="Eraser"
 						onclick={() => choose('eraser')}><Eraser size={18} /></button>
 				</div>
@@ -2974,7 +3148,7 @@
 						class:active={tool === 'symbol'}
 						class="rail-btn"
 						data-tool="symbol"
-						title="Symbols (S)"
+						title={$hoverHints ? 'Symbols (S)' : undefined}
 						aria-label="Symbols"
 						onclick={() => choose('symbol')}>
 						{#if tool === 'symbol'}
@@ -2989,7 +3163,7 @@
 						class:active={tool === 'text'}
 						class="rail-btn"
 						data-tool="text"
-						title="Text (T)"
+						title={$hoverHints ? 'Text (T)' : undefined}
 						aria-label="Text"
 						onclick={() => choose('text')}><Type size={18} /></button>
 				</div>
@@ -2998,14 +3172,14 @@
 					<button
 						type="button"
 						class="rail-btn"
-						title="Undo"
+						title={$hoverHints ? 'Undo' : undefined}
 						aria-label="Undo"
 						disabled={!canUndo}
 						onclick={undo}><Undo2 size={18} /></button>
 					<button
 						type="button"
 						class="rail-btn"
-						title="Redo"
+						title={$hoverHints ? 'Redo' : undefined}
 						aria-label="Redo"
 						disabled={!canRedo}
 						onclick={redo}><Redo2 size={18} /></button>
@@ -3014,7 +3188,7 @@
 				<button
 					type="button"
 					class="rail-btn rail-close"
-					title="Close tools"
+					title={$hoverHints ? 'Close tools' : undefined}
 					aria-label="Close annotation tools"
 					onclick={toggleControls}><X size={17} /></button>
 			</aside>
@@ -3029,7 +3203,7 @@
 									class="swatch"
 									class:selected={color === swatch}
 									style={`--swatch:${swatch}`}
-									title={swatch}
+									title={$hoverHints ? (swatch) : undefined}
 									onclick={() => (color = swatch)}></button>
 							{/each}
 						</div>
@@ -3061,7 +3235,7 @@
 					<button
 						type="button"
 						class="symbol-chip"
-						title="Open symbol picker"
+						title={$hoverHints ? 'Open symbol picker' : undefined}
 						aria-label="Open symbol picker"
 						onclick={() => (symbolSheetCollapsed = false)}>
 						<span class="symbol-chip-glyph">{selectedSymbol.glyph}</span>
@@ -3081,11 +3255,11 @@
 								<button
 									type="button"
 									class="icon-button"
-									title="Minimize"
+									title={$hoverHints ? 'Minimize' : undefined}
 									aria-label="Minimize symbol picker"
 									onclick={() => (symbolSheetCollapsed = true)}
 									><Minus size={16} /></button>
-								<!-- <button type="button" class="icon-button" title="Close symbols" aria-label="Close symbols" onclick={() => choose('pen')}><X size={16} /></button> -->
+								<!-- <button type="button" class="icon-button" title={$hoverHints ? 'Close symbols' : undefined} aria-label="Close symbols" onclick={() => choose('pen')}><X size={16} /></button> -->
 							</div>
 						</header>
 
@@ -3127,7 +3301,7 @@
 									type="button"
 									class="symbol-tile"
 									class:selected={selectedSymbol.id === symbol.id}
-									title={symbol.name}
+									title={$hoverHints ? (symbol.name) : undefined}
 									onclick={() => {
 										selectedSymbol = symbol;
 									}}>
@@ -3179,6 +3353,16 @@
 </div>
 
 <style>
+	.ink-save-alert {
+		position: absolute;
+		z-index: 70;
+		right: 16px;
+		bottom: 76px;
+		padding: 10px;
+		border-radius: 8px;
+		background: var(--sonora-bg-panel-solid);
+	}
+
 	.toolbar-divider {
 		height: 18px;
 		width: 1px;
@@ -3268,14 +3452,11 @@
 	.page-controls {
 		gap: 3px !important;
 	}
-	.page-controls input {
+	.page-controls .page-number {
 		border-color: transparent !important;
 		background: var(--sonora-bg-hover) !important;
 		width: 34px !important;
 		font-size: 11px;
-	}
-	.page-controls > span {
-		font-size: 10px;
 	}
 	.layer-chip {
 		font-size: 9px;
@@ -3460,7 +3641,63 @@
 		margin-top: 2px;
 	}
 	.page-controls {
+		position: relative;
 		justify-content: center;
+	}
+	@media (max-width: 900px) { .page-controls .endpoint { display: none; } }
+	.seek-toggle,
+	.seek-actions button {
+		color: var(--sonora-text-muted);
+		font: inherit;
+		font-size: 11px;
+		border: 0;
+		border-radius: 6px;
+		background: transparent;
+		cursor: pointer;
+	}
+	.seek-toggle {
+		min-height: 34px;
+		padding: 0 5px;
+		white-space: nowrap;
+	}
+	.seek-toggle:disabled {
+		cursor: default;
+	}
+	.seek-toggle:not(:disabled):hover,
+	.seek-actions button:hover {
+		background: var(--sonora-bg-hover);
+		color: var(--sonora-text);
+	}
+	.seek-panel {
+		position: absolute;
+		z-index: 1;
+		top: calc(100% + 8px);
+		left: 50%;
+		transform: translateX(-50%);
+		width: min(300px, 82vw);
+		padding: 10px;
+		border: 1px solid var(--sonora-border-strong);
+		border-radius: 10px;
+		background: var(--sonora-bg-deep);
+		box-shadow: 0 8px 20px #0006;
+	}
+	.seek-actions {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 6px;
+	}
+	.seek-actions button {
+		min-height: 30px;
+	}
+	.rehearsal-mark-form { display: flex; gap: 6px; align-items: center; }
+	.rehearsal-mark-form input { min-width: 0; flex: 1; padding: 6px; }
+	.seek-panel input[type="range"] {
+		display: block;
+		width: 100%;
+		height: 28px;
+		margin: 3px 0 0;
+		cursor: pointer;
 	}
 	.icon-button,
 	.text-button {
@@ -3514,7 +3751,7 @@
 		font-size: 11px;
 		animation: settings-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 	}
-	.page-controls input {
+	.page-controls .page-number {
 		width: 48px;
 		height: 34px;
 		border: 1px solid var(--sonora-border-strong);

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { foldSearchText } from '../searchText';
 	import { dialogFocus } from './dialogFocus';
 	import {
 		Download,
@@ -54,9 +55,8 @@
 	let editionFilter = $state('');
 	const visibleScores = $derived(
 		scores.filter((s) =>
-			`${s.description} ${s.publisher} ${s.editor} ${s.arranger} ${s.section}`
-				.toLowerCase()
-				.includes(editionFilter.toLowerCase())
+			foldSearchText(`${s.description} ${s.publisher} ${s.editor} ${s.arranger} ${s.section}`)
+				.includes(foldSearchText(editionFilter))
 		)
 	);
 
@@ -64,22 +64,24 @@
 
 	async function runSearch() {
 		const current = ++request;
+		const submitted = query;
 		error = '';
 		notice = '';
 		selected = null;
 		scores = [];
 		if (!query.trim()) {
+			searching = false;
 			hits = [];
 			return;
 		}
 		searching = true;
 		try {
 			const results = await searchImslp(query, 30);
-			if (current !== request) return;
+			if (current !== request || query !== submitted) return;
 			hits = results;
 			if (!hits.length) notice = 'No works matched that search.';
 		} catch (e) {
-			if (current !== request) return;
+			if (current !== request || query !== submitted) return;
 			error =
 				e instanceof Error
 					? e.message

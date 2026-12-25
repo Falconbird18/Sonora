@@ -84,6 +84,7 @@ async function openDocument(
 	}
 	return {
 		pageCount: pages.length,
+		promoteRender: (signal) => client.promote(signal),
 		pages,
 		async renderPage(pageIndex, options) {
 			const result = await render('blob', pageIndex, options);

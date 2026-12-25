@@ -2,6 +2,7 @@
 	import { dialogFocus } from './dialogFocus';
 	import {
 		analyzeImport,
+		enrichImportCandidate,
 		applyImslpMatch,
 		fileFingerprint,
 		suggestFilename,
@@ -44,6 +45,8 @@
 			);
 			for (const row of rows)
 				if (row.score.contentHash) hashes.add(row.score.contentHash);
+			const shouldEnrich = online && imslpAvailable();
+			const pendingLookup: { id: string; title: string; composer: string }[] = [];
 			const selected = Array.from(files).filter((f) => /\.pdf$/i.test(f.name));
 			if (!selected.length) error = 'Choose PDF files to import.';
 			for (const [index, file] of selected.entries()) {
@@ -66,10 +69,14 @@
 								duplicate: true,
 								status: 'Duplicate PDF · already in library or this batch'
 							}
-						: await analyzeImport(file, online, ocr);
+						: await analyzeImport(file, false, ocr);
 					row.score.contentHash = hash;
 					hashes.add(hash);
-					if (!cancelled) rows.push(row);
+					if (!cancelled) {
+						rows.push(row);
+						if (shouldEnrich && !row.error && !row.duplicate)
+							pendingLookup.push({ id: row.score.id, title: row.score.title, composer: row.score.composer });
+					}
 				} catch (e) {
 					if (!cancelled)
 						rows = [
@@ -88,6 +95,26 @@
 							}
 						];
 				}
+			}
+			if (!cancelled && !stopRequested && pendingLookup.length) {
+				progress = 'Looking up IMSLP metadata. Local suggestions are ready.';
+				let nextLookup = 0;
+				const enrich = async () => {
+					while (!cancelled && !stopRequested && nextLookup < pendingLookup.length) {
+						const original = pendingLookup[nextLookup++];
+						const row = rows.find((item) => item.score.id === original.id);
+						if (!row || row.score.title !== original.title || row.score.composer !== original.composer) continue;
+						const candidate = { ...row, score: $state.snapshot(row.score) };
+						await enrichImportCandidate(candidate);
+						if (cancelled || stopRequested) return;
+						row.matches = candidate.matches;
+						if (row.score.title === original.title && row.score.composer === original.composer) {
+							row.score = candidate.score;
+							row.status = candidate.status;
+						}
+					}
+				};
+				await Promise.all([enrich(), enrich()]);
 			}
 		} catch (e) {
 			error = String(e);
@@ -221,7 +248,7 @@
 			</p>{/if}{#if analyzing}<button
 				disabled={stopRequested}
 				onclick={() => (stopRequested = true)}
-				>{stopRequested ? 'Stopping after this file…' : 'Stop analysis'}</button
+				>{stopRequested ? 'Stopping after current work…' : 'Stop analysis'}</button
 			>{/if}
 		{#if error}<p role="alert">{error}</p>{/if}
 		{#if rows.length}<div class="batch">

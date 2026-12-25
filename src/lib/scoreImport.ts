@@ -1,3 +1,4 @@
+import { foldSearchText } from './searchText';
 import { invoke } from '@tauri-apps/api/core';
 import { COMPOSERS, findComposer } from './composerDatabase';
 import { openPdf, closePdf } from './pdfUtils';
@@ -15,13 +16,7 @@ const composerTerms = (c: (typeof COMPOSERS)[number]) => [
 	...c.aliases
 ];
 
-const normalizeImportText = (s: string) =>
-	s
-		.normalize('NFD')
-		.replace(/[\u0300-\u036f]/g, '')
-		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, ' ')
-		.trim();
+const normalizeImportText = foldSearchText;
 
 let indexedComposers: typeof COMPOSERS | undefined;
 let importTerms: Array<{
@@ -47,14 +42,19 @@ export function suggestFilename(filename: string, text = '') {
 		.replace(/\s+/g, ' ')
 		.trim();
 	const normalizedTitle = ` ${normalizeImportText(title)} `;
-	const candidates = getImportTerms()
-		.filter(({ terms }) =>
-			terms.some(
-				(term) => term.length > 3 && normalizedTitle.includes(` ${term} `)
-			)
-		)
-		.map(({ composer }) => composer);
-	const composer = candidates.length === 1 ? candidates[0] : undefined;
+	const resolve = (source: string, contextual: boolean) => {
+		const candidates = getImportTerms().flatMap(({ composer, terms }) => {
+			const strength = Math.max(0, ...terms.map((term) => {
+				if (term.length < 3 || !source.includes(` ${term} `)) return 0;
+				if (term === normalizeImportText(composer.name) || (term.includes(' ') && terms.indexOf(term) === 1)) return 3;
+				const given = normalizeImportText(composer.name).split(' ')[0];
+				return contextual || term === given ? 0 : 1;
+			}));
+			return strength ? [{ composer, strength }] : [];
+		}).sort((a, b) => b.strength - a.strength);
+		return candidates[0]?.strength !== candidates[1]?.strength ? candidates[0]?.composer : undefined;
+	};
+	const composer = resolve(normalizedTitle, false);
 	if (composer) {
 		for (const alias of composerTerms(composer).sort(
 			(a, b) => b.length - a.length
@@ -75,17 +75,7 @@ export function suggestFilename(filename: string, text = '') {
 	const normalizedText = !composer
 		? ` ${normalizeImportText(text.slice(0, 6000))} `
 		: '';
-	const textMatches = !composer
-		? getImportTerms()
-				.filter(({ terms }) =>
-					terms.some(
-						(term) => term.length > 6 && normalizedText.includes(` ${term} `)
-					)
-				)
-				.map(({ composer }) => composer)
-		: [];
-	const recognized =
-		composer || (textMatches.length === 1 ? textMatches[0] : undefined);
+	const recognized = composer || resolve(normalizedText, true);
 	return {
 		title:
 			title ||
@@ -193,7 +183,7 @@ export async function analyzeImport(
 		await closePdf(opened);
 	}
 	const suggestion = suggestFilename(file.name, text);
-	let score: ScoreItem = {
+	const score: ScoreItem = {
 		id: crypto.randomUUID(),
 		...suggestion,
 		pdfBlob: file,
@@ -203,69 +193,36 @@ export async function analyzeImport(
 		addedAt: Date.now(),
 		fileSize: file.size
 	};
-	let matches: import('./imslp').ImslpSearchHit[] = [];
-	let status =
+	const status =
 		(text.trim()
 			? ocrStatus
 				? 'Filename + local OCR'
 				: 'Filename + local PDF text'
 			: 'Filename only · scanned PDF') + (text.trim() ? '' : ocrStatus);
-	if (online && imslpAvailable())
-		try {
-			const hits = (matches = await searchImslp(
-				`${suggestion.title} ${suggestion.composer === 'Unknown Composer' ? '' : suggestion.composer}`,
-				6
-			));
-			const normalize = (s: string) =>
-				s
-					.toLowerCase()
-					.replace(/[^\p{L}\p{N}]+/gu, '')
-					.trim();
-			const exactMatches = hits.filter((h) => {
-				const parsed = parseWorkTitle(h.title);
-				return (
-					normalize(parsed.title) === normalize(suggestion.title) &&
-					(suggestion.composer === 'Unknown Composer' ||
-						findComposer(parsed.composer)?.id === suggestion.composerId)
-				);
-			});
-			const match = exactMatches.length === 1 ? exactMatches[0] : undefined;
-			if (match) {
-				const parsed = parseWorkTitle(match.title),
-					details = await getWorkScores(match.title),
-					c = findComposer(parsed.composer);
-				score = {
-					...score,
-					title: details.metadata.title || parsed.title,
-					workTitle: parsed.title,
-					workId: `imslp:${match.title}`,
-					composer: c?.name || parsed.composer,
-					composerId: c?.id,
-					composerPeriod: c?.period,
-					composerCountry: c?.country,
-					composerBirthPlace: c?.birthPlace,
-					composerBirthYear: c?.birthYear,
-					composerDeathYear: c?.deathYear,
-					catalogue: details.metadata.catalogue,
-					key: details.metadata.key,
-					instruments: details.metadata.instruments,
-					compositionDate: details.metadata.compositionDate,
-					movements: details.metadata.movements,
-					imslpPage: match.title,
-					tags: [
-						...new Set([
-							...suggestion.tags,
-							...[details.metadata.period].filter((x): x is string => !!x)
-						])
-					]
-				};
-				status = 'IMSLP match · review suggested metadata';
-			} else status += ' · no exact IMSLP match';
-		} catch {
-			status += ' · IMSLP unavailable';
-		}
-	return { file, score, selected: true, status, matches };
+	const candidate: ImportCandidate = { file, score, selected: true, status };
+	if (online && imslpAvailable()) await enrichImportCandidate(candidate);
+	return candidate;
 }
+
+export async function enrichImportCandidate(candidate: ImportCandidate) {
+	const local = candidate.score;
+	try {
+		const composer = local.composer === 'Unknown Composer' ? '' : local.composer;
+		const matches = await searchImslp(`${local.title} ${composer}`, 6);
+		candidate.matches = matches;
+		const exact = matches.filter((hit) => {
+			const parsed = parseWorkTitle(hit.title);
+			return foldSearchText(parsed.title) === foldSearchText(local.title) &&
+				(!composer || foldSearchText(parsed.composer) === foldSearchText(composer) ||
+					(!!local.composerId && findComposer(parsed.composer)?.id === local.composerId));
+		});
+		if (exact.length === 1) await applyImslpMatch(candidate, exact[0].title);
+		else candidate.status += ' · no exact IMSLP match';
+	} catch {
+		candidate.status += ' · IMSLP unavailable';
+	}
+}
+
 export async function fileFingerprint(file: File) {
 	return Array.from(
 		new Uint8Array(

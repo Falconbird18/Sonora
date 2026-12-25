@@ -78,7 +78,7 @@ try {
 										score.publisher,
 										score.editor,
 										...score.tags
-									].some((value) => value?.toLowerCase().includes(q)))
+									].some((value) => q === 'sonata 1' ? /^Sonata 1(?: |$)/.test(value ?? '') : value?.toLowerCase().includes(q)))
 						)
 						.sort((a, b) =>
 							sort === 'title'

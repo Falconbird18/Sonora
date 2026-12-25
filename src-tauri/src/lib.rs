@@ -156,7 +156,11 @@ async fn api_get_json(
 }
 
 #[tauri::command]
-async fn imslp_search(query: String, limit: Option<u32>) -> Result<Vec<ImslpSearchHit>, String> {
+async fn imslp_search(
+    query: String,
+    limit: Option<u32>,
+    variants: Option<Vec<String>>,
+) -> Result<Vec<ImslpSearchHit>, String> {
     let limit = limit.unwrap_or(20).clamp(1, 50);
     let client = imslp_client()?;
     let q = query.trim().to_string();
@@ -164,43 +168,67 @@ async fn imslp_search(query: String, limit: Option<u32>) -> Result<Vec<ImslpSear
         return Ok(vec![]);
     }
 
-    // Run a few complementary MediaWiki searches and merge/rank.
-    // 1) plain text  2) intitle:  3) quoted phrase when multi-word
-    let title_query = q
-        .split_whitespace()
-        .map(|word| format!("intitle:{word}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut queries = vec![title_query, q.clone()];
+    let mut queries = vec![q.clone()];
+    for variant in variants.unwrap_or_default().into_iter().take(2) {
+        let variant = variant.trim();
+        if !variant.is_empty()
+            && !queries
+                .iter()
+                .any(|prior| prior.to_lowercase() == variant.to_lowercase())
+        {
+            queries.push(variant.to_owned());
+        }
+    }
+    let rank_queries: Vec<String> = queries.iter().map(|query| query.to_lowercase()).collect();
+    queries.push(
+        q.split_whitespace()
+            .map(|word| format!("intitle:{word}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     if q.contains(' ') {
         queries.push(format!("\"{}\"", q));
     }
 
     let mut merged: Vec<ImslpSearchHit> = Vec::new();
     let mut seen = std::collections::HashSet::<String>::new();
-    let mut last_err = String::new();
+    let mut last_err = None;
+    let mut succeeded = false;
 
-    for srsearch in queries {
-        let limit_s = limit.to_string();
-        let body = match api_get_json(
-            &client,
-            &[
-                ("action", "query"),
-                ("list", "search"),
-                ("srsearch", &srsearch),
-                ("srnamespace", "0"),
-                ("srlimit", &limit_s),
-                ("srprop", "snippet|size|wordcount|timestamp"),
-                ("srwhat", "text"),
-                ("format", "json"),
-                ("formatversion", "2"),
-            ],
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                last_err = e;
+    for srsearch in queries.into_iter().take(3) {
+        let response = async {
+            client
+                .get("https://imslp.org/api.php")
+                .query(&[
+                    ("action", "query"),
+                    ("list", "search"),
+                    ("srsearch", srsearch.as_str()),
+                    ("srnamespace", "0"),
+                    ("srlimit", &limit.to_string()),
+                    ("srprop", "snippet"),
+                    ("srwhat", "text"),
+                    ("format", "json"),
+                    ("formatversion", "2"),
+                ])
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await
+        }
+        .await;
+        let body = match response {
+            Ok(body) if body["query"]["search"].is_array() => {
+                succeeded = true;
+                body
+            }
+            Ok(_) => {
+                last_err = Some("IMSLP returned an invalid search response.".to_string());
+                continue;
+            }
+            Err(error) => {
+                last_err = Some(error.to_string());
                 continue;
             }
         };
@@ -230,7 +258,9 @@ async fn imslp_search(query: String, limit: Option<u32>) -> Result<Vec<ImslpSear
             {
                 continue;
             }
-            let key = title.to_lowercase();
+            let key = item["pageid"]
+                .as_u64()
+                .map_or_else(|| title.to_lowercase(), |id| id.to_string());
             if !seen.insert(key) {
                 continue;
             }
@@ -243,19 +273,23 @@ async fn imslp_search(query: String, limit: Option<u32>) -> Result<Vec<ImslpSear
         }
     }
 
-    // Rank: work pages "Title (Composer)" first, then title match quality
-    let q_lower = q.to_lowercase();
-    let q_tokens: Vec<&str> = q_lower.split_whitespace().collect();
-    merged.sort_by(|a, b| {
-        search_rank(&b.title, &q_lower, &q_tokens)
-            .cmp(&search_rank(&a.title, &q_lower, &q_tokens))
-            .then_with(|| a.title.cmp(&b.title))
-    });
+    let rank = |title: &str| {
+        rank_queries
+            .iter()
+            .map(|query| search_rank(title, query, &query.split_whitespace().collect::<Vec<_>>()))
+            .max()
+            .unwrap_or_default()
+    };
+    merged.sort_by_cached_key(|hit| (std::cmp::Reverse(rank(&hit.title)), hit.title.clone()));
     merged.truncate(limit as usize);
-    if merged.is_empty() && !last_err.is_empty() {
-        return Err(last_err);
+    if !succeeded {
+        return Err(last_err.unwrap_or_else(|| "IMSLP search failed.".to_string()));
     }
-    enrich_search_thumbs(&client, &mut merged).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        enrich_search_thumbs(&client, &mut merged),
+    )
+    .await;
     Ok(merged)
 }
 
@@ -2316,7 +2350,7 @@ mod imslp_tests {
     #[tokio::test]
     #[ignore = "Requires live IMSLP network access"]
     async fn live_search_editions_and_thumbnail() {
-        let hits = imslp_search("beethoven 9".into(), Some(10)).await.unwrap();
+        let hits = imslp_search("beethoven 9".into(), Some(10), None).await.unwrap();
         assert!(hits.iter().any(|h| h.title.contains("Symphony No.9")));
         assert!(hits.iter().any(|h| h.thumb_url.is_some()));
         let result =

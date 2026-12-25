@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'vite';
 const server = await createServer({
+	environments: { ssr: { optimizeDeps: { noDiscovery: true, include: [] } } },
 	server: { middlewareMode: true, hmr: false, ws: false },
 	appType: 'custom'
 });
@@ -8,6 +9,21 @@ try {
 	const { suggestFilename } = await server.ssrLoadModule(
 		'/src/lib/scoreImport.ts'
 	);
+	const { COMPOSERS } = await server.ssrLoadModule('/src/lib/composerDatabase.ts');
+	for (const composer of COMPOSERS) {
+		assert.equal(suggestFilename(composer.name + '_Sonata.pdf').composerId, composer.id, composer.name);
+	}
+	assert.equal(suggestFilename('Franz_Sonata.pdf').composerId, undefined);
+	const { createLibraryQuery } = await server.ssrLoadModule('/src/lib/libraryQuery.ts');
+	const query = createLibraryQuery([
+		{ id: '9', title: 'Pavane', composer: 'Gabriel Fauré', catalogue: 'Op. 9' },
+		{ id: '90', title: 'Pavane', composer: 'Gabriel Fauré', catalogue: 'Op. 90' }
+	]);
+	for (const search of ['Faure', 'Fauré', 'FAURE\u0301 PAVANE']) {
+		assert.equal(query({ search, composer: null, filter: 'all', sort: 'title' }).length, 2);
+	}
+	assert.deepEqual(query({ search: 'pavane faure op9', composer: null, filter: 'all', sort: 'title' })
+		.map((score) => score.id), ['9']);
 	for (const name of [
 		'IMSLP109823898_Beethoven_Sonata_Op.27_No.2.pdf',
 		'Beethoven-Sonata_Op.27_No.2-IMSLP109823898.pdf',

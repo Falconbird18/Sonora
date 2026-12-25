@@ -14,6 +14,7 @@ export type AppSettings = {
 	fileOrganization: FileOrganization;
 	paperTexture: boolean;
 	reduceMotion: boolean;
+	hoverHints?: boolean;
 	compactLibrary: boolean;
 	/** When true, changing a score's composer moves its PDF into {library}/{composerId}/. */
 	organizeByComposer: boolean;
@@ -40,6 +41,7 @@ const defaults: AppSettings = {
 	fileOrganization: 'composer-work',
 	paperTexture: true,
 	reduceMotion: false,
+	hoverHints: true,
 	compactLibrary: false,
 	organizeByComposer: true,
 	autoLayout: true,
@@ -104,6 +106,7 @@ function load(): AppSettings {
 				? (parsed.theme as ThemePreference)
 				: defaults.theme,
 			reduceMotion: !!parsed.reduceMotion,
+			hoverHints: parsed.hoverHints !== false,
 			compactLibrary: !!parsed.compactLibrary,
 			organizeByComposer:
 				typeof parsed.organizeByComposer === 'boolean'

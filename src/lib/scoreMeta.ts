@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { get } from 'svelte/store';
 import { db } from './db';
-import { findComposer } from './composerDatabase';
+import { findComposer, getComposer } from './composerDatabase';
 import { isTauri } from './paths';
 import { settings } from './settingsStore';
 import type { ScoreItem, ScoreMetadataUpdate } from './types';
@@ -40,6 +40,11 @@ export function plainScore(input: ScoreItem): ScoreItem {
 			visible: l.visible !== false
 		}));
 	if (input.metadataEdited) out.metadataEdited = true;
+	if (Array.isArray(input.rehearsalMarks))
+		out.rehearsalMarks = input.rehearsalMarks.filter((mark) =>
+			typeof mark?.name === 'string' && !!mark.name.trim() &&
+			Number.isInteger(mark.page) && mark.page > 0)
+			.map(({ name, page }) => ({ name: name.trim().slice(0, 80), page }));
 	if (input.composerId) out.composerId = String(input.composerId);
 	if (input.composerPeriod) out.composerPeriod = String(input.composerPeriod);
 	if (input.composerCountry)
@@ -219,7 +224,7 @@ export async function saveScoreMetadata(
 	if (!existing) throw new Error('Score not found');
 
 	const composer = payload.composerId
-		? findComposer(payload.composerId)
+		? getComposer(payload.composerId)
 		: findComposer(payload.composer);
 	const next = plainScore({
 		...existing,

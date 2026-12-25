@@ -4,6 +4,7 @@
 	import type { ScoreMetadataUpdate } from '../types';
 	import {
 		findComposer,
+		getComposer,
 		searchComposers,
 		type ComposerRecord
 	} from '../composerDatabase';
@@ -106,7 +107,7 @@
 		editingTags = [...tags];
 		tagDraft = '';
 		selectedComposer = composerId
-			? findComposer(composerId)
+			? getComposer(composerId)
 			: findComposer(composer);
 		composerSearch = composer || '';
 	});

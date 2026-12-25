@@ -40,6 +40,7 @@ export interface PdfDocumentRenderer {
 		pageIndex: number,
 		options?: PdfRenderOptions
 	): Promise<ImageData>;
+	promoteRender?(signal: AbortSignal): void;
 	getPageText?(pageIndex: number): Promise<string>;
 	close(): Promise<void>;
 }

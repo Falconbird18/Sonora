@@ -1,5 +1,7 @@
 import { diskFolderId, parentPath } from './libraryFolderPaths';
 import { reconcileDiskFolders } from './libraryFolders';
+import { findComposer } from './composerDatabase';
+import { suggestFilename } from './scoreImport';
 import { createMoveMatcher } from './fileIdentity';
 import { invoke } from '@tauri-apps/api/core';
 import { plainScore, migrateAnnotations } from './scoreMeta';
@@ -95,9 +97,18 @@ function stableId(path: string) {
 	return `${ROOT_FOLDER_ID}:${path}`;
 }
 
-function composerFromPath(path: string) {
+function composerFromPath(path: string, existing?: ScoreItem): Pick<ScoreItem, 'composer' | 'composerId'> {
+	if (existing && (existing.metadataEdited || (existing.composer && existing.composer !== 'Unknown Composer')))
+		return { composer: existing.composer, composerId: existing.composerId };
 	const parts = path.split(/[/\\]/);
-	return parts.length > 1 ? parts[0] : 'Unknown Composer';
+	const filename = parts.pop() ?? path;
+	const suggestion = suggestFilename(filename);
+	if (suggestion.composerId) return { composer: suggestion.composer, composerId: suggestion.composerId };
+	for (const part of parts) {
+		const match = findComposer(part);
+		if (match) return { composer: match.name, composerId: match.id };
+	}
+	return { composer: 'Unknown Composer' };
 }
 
 function plainFolder(folder: FolderSource): FolderSource {
@@ -249,10 +260,7 @@ async function syncNativeFolder(folder: FolderSource) {
 			...old,
 			id,
 			title: old?.title ?? file.name.replace(/\.pdf$/i, ''),
-			composer:
-				old?.composer && old.composer !== 'Unknown Composer'
-					? old.composer
-					: composerFromPath(file.relative_path),
+			...composerFromPath(file.relative_path, old),
 			nativePath: file.path,
 			thumbnailUrl: old?.thumbnailUrl,
 			thumbnailVersion: old?.thumbnailVersion,
@@ -410,10 +418,7 @@ async function syncBrowserFolder(folder: FolderSource) {
 			...old,
 			id,
 			title: old?.title ?? file.name.replace(/\.pdf$/i, ''),
-			composer:
-				old?.composer && old.composer !== 'Unknown Composer'
-					? old.composer
-					: composerFromPath(path),
+			...composerFromPath(path, old),
 			pdfBlob: blob,
 			thumbnailUrl: contentChanged ? undefined : old?.thumbnailUrl,
 			thumbnailVersion: old?.thumbnailVersion,

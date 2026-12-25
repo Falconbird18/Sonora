@@ -42,7 +42,7 @@
 	import AppSelect from './ui/AppSelect.svelte';
 	import { createList } from './lists';
 
-	import { createLibraryQuery } from './libraryQuery';
+	import { createLibraryQuery, libraryComposerName } from './libraryQuery';
 	import { repairMetadata, createRepairContext } from './works';
 	import { formatComposer } from './composerDisplay';
 	import ScoreCard from './ui/ScoreCard.svelte';
@@ -910,11 +910,14 @@
 	const composers = $derived.by(() => {
 		const counts: Record<string, number> = {};
 		for (const score of scores) {
-			const name = score.composer || 'Unknown Composer';
+			const name = libraryComposerName(score);
 			counts[name] = (counts[name] ?? 0) + 1;
 		}
 		return counts;
 	});
+	const composerRows = $derived(
+		Object.entries(composers).sort(([a], [b]) => a.localeCompare(b))
+	);
 	const queryLibrary = $derived(createLibraryQuery(scores));
 	const filtered = $derived(queryLibrary({ search, composer, filter, sort }));
 	$effect(() => {
@@ -975,7 +978,7 @@
 				: selectedFolder
 					? selectedFolder.name
 					: composer
-						? formatComposer(composer, $settings.composerDisplay)
+						? (composer === 'Unknown Composer' ? 'Unknown' : formatComposer(composer, $settings.composerDisplay))
 						: filter === 'favorites'
 							? 'Favorites'
 							: filter === 'recent'
@@ -1169,9 +1172,7 @@
 			{#if Object.keys(composers).length}
 				<section>
 					<h2>Composers</h2>
-					{#each Object.entries(composers)
-						.sort((a, b) => a[0].localeCompare(b[0]))
-						.slice(0, 16) as [name, count]}
+					{#each composerRows as [name, count] (name)}
 						{@const portrait = getComposerPortrait(name)}
 						<button
 							class:active={!selectedList && composer === name}
@@ -1182,7 +1183,7 @@
 								filter = 'all';
 							}}>
 							<ComposerPortrait {name} src={portrait} />
-							<span>{formatComposer(name, $settings.composerDisplay)}</span><b
+							<span>{(name === 'Unknown Composer' ? 'Unknown' : formatComposer(name, $settings.composerDisplay))}</span><b
 								>{count}</b>
 						</button>
 					{/each}

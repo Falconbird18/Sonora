@@ -164,6 +164,16 @@ frame();
 assert.ok(context.panX > beforeRelease, 'release retains momentum velocity');
 context.onWheel({ ...wheel, ctrlKey: false, deltaX: 0, deltaY: 10 });
 assert.equal(context.panMomentumRaf, 0, 'wheel interrupts momentum');
+frame();
+const beforeWheelPan = { x: context.panX, y: context.panY };
+for (let i = 0; i < 4; i++)
+	context.onWheel({ ...wheel, ctrlKey: false, deltaX: 3, deltaY: 2 });
+assert.equal(context.panX, beforeWheelPan.x, 'wheel panning waits for a frame');
+assert.equal(context.panY, beforeWheelPan.y);
+frame();
+assert.equal(context.panX, beforeWheelPan.x - 12, 'one frame applies all horizontal wheel deltas');
+assert.equal(context.panY, beforeWheelPan.y - 8, 'one frame applies all vertical wheel deltas');
+
 context.onWorkspacePointerDown(pointer);
 now += 16;
 context.onWorkspacePointerMove({ ...pointer, clientX: 140 });
@@ -235,7 +245,7 @@ assert.equal(
 	'fallback mouse-up releases captured element'
 );
 
-context.strokes = { 1: [{ id: 'saved' }, { id: 'interrupted' }] };
+context.strokes = { 1: [{ id: 'saved' }] };
 context.drawing = {
 	page: 1,
 	stroke: { id: 'interrupted' },
@@ -396,6 +406,44 @@ context.onWorkspacePointerUp({
 });
 assert.equal(turns, 2, 'release outside edge does not turn page');
 console.log('Viewer gesture regressions passed');
+
+// Large jumps clamp to the document bounds and schedule only the selected page.
+const seekHandlers = source.statements
+	.filter((node) => ts.isFunctionDeclaration(node) && ['goToPage', 'navigateToPage'].includes(node.name?.text))
+	.map((node) => node.getText(source))
+	.join('\n');
+const rendered = [];
+const seek = vm.createContext({
+	pdf: { numPages: 350 },
+	page: 267,
+	pageInput: '',
+	needsCenter: false,
+	pageTransition: false,
+	seekPreview: 350,
+	previousJump: null,
+	queuedTurns: [1, 1, -1],
+	hasPainted: true,
+	cancelHandwriting() {},
+	cancelViewGesture() {},
+	clearTimeout() {},
+	zoomTimer: 0,
+	stopPanMomentum() {},
+	persistPrefs() {},
+	ensureHistory() {},
+	render() { rendered.push(seek.page); }
+});
+vm.runInContext(ts.transpile(seekHandlers, { target: ts.ScriptTarget.ES2022 }), seek);
+seek.goToPage();
+assert.equal(seek.pageInput, '267', 'empty input retains the current page');
+seek.pageInput = '400';
+seek.goToPage();
+assert.equal(seek.pageInput, '350', 'jump clamps to the last page');
+assert.equal(seek.queuedTurns.length, 0, 'jump drops queued page turns');
+assert.equal(seek.seekPreview, null);
+assert.deepEqual(rendered, [350]);
+seek.navigateToPage(1);
+assert.deepEqual(rendered, [350, 1]);
+console.log('Viewer seek regressions passed');
 
 // The new preference must coexist with main's handwriting settings and old saves.
 const stores = await import('svelte/store');

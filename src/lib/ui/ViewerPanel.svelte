@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { hoverHints } from '../hoverHints';
 	import type { Snippet } from 'svelte';
 	import { X } from '@lucide/svelte';
 	let {
@@ -24,7 +25,7 @@
 			class="close"
 			onclick={onClose}
 			aria-label={`Close ${title.toLowerCase()}`}
-			title="Close"><X size={17} /></button>
+			title={$hoverHints ? 'Close' : undefined}><X size={17} /></button>
 	</header>
 	{@render children()}
 </aside>

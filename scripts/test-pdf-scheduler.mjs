@@ -72,6 +72,19 @@ try {
 	assert.equal(worker.sent.at(-1).documentId, 'prefetch');
 	worker.reply();
 	await speculative;
+	const beforePromotion = client.request({ method: 'warm' });
+	const low = client.request({ method: 'bitmap', documentId: 'older-prefetch' }, 1);
+	const promoted = new AbortController();
+	const visible = client.request({ method: 'bitmap', documentId: 'promoted-page' }, 1, promoted.signal);
+	client.promote(promoted.signal);
+	worker.reply();
+	await beforePromotion;
+	assert.equal(worker.sent.at(-1).documentId, 'promoted-page');
+	worker.reply();
+	await visible;
+	assert.equal(worker.sent.at(-1).documentId, 'older-prefetch');
+	worker.reply();
+	await low;
 	const blocker = client.request({ method: 'warm' });
 	const abort = new AbortController();
 	const cancelled = assert.rejects(

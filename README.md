@@ -4,6 +4,8 @@ A fast, cross-platform sheet music library and score viewer built with Svelte, V
 
 Import individual PDFs or folders, review smart title and tag suggestions, browse by composer, and practice with a metronome, chromatic tuner, and layered annotations.
 
+See the [Sonora 1.4 implementation plan](docs/sonora-1.4.md) and [verification results](docs/sonora-1.4-verification.md).
+
 ## Features
 
 - **Reliable PDF rendering** — PDFium canvas API, high-DPI output, progress feedback, dual-page view, and adjacent-page prefetch
@@ -65,6 +67,7 @@ Musical symbols use **Leland** (SIL OFL) from [MuseScoreFonts/Leland](https://gi
 | Key | Action |
 | --- | --- |
 | `←` `→` `Space` `PageUp/Down` | Turn pages |
+| `Home` / `End` | Jump to the first / last page |
 | `F` | Reading / focus mode |
 | `P` `H` `E` `S` `T` | Pen, highlight, eraser, symbols, text |
 | `Esc` | Close panels, then return to the library |

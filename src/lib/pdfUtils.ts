@@ -15,7 +15,7 @@ type RenderParams = {
 	viewport: Viewport;
 	priority?: 'interactive' | 'prefetch';
 };
-export type PdfRenderTask = { promise: Promise<void>; cancel(): void };
+export type PdfRenderTask = { promise: Promise<void>; cancel(): void; promote?(): void };
 export type PdfPageProxy = {
 	pageNumber: number;
 	getViewport(options: { scale: number }): Viewport;
@@ -34,6 +34,7 @@ export type PdfDocumentProxy = {
 		pageIndex: number,
 		options?: PdfRenderOptions
 	): Promise<ImageData>;
+	promoteRender?(signal: AbortSignal): void;
 	cleanup(): Promise<void>;
 };
 type RenderedPdfPage = { blob: Blob; width: number; height: number };
@@ -165,6 +166,7 @@ function wrapDocument(document: PdfDocumentRenderer): OpenedPdf {
 		renderPage(pageIndex, options) {
 			return document.renderPage(pageIndex, options);
 		},
+		promoteRender: document.promoteRender,
 		renderPixels: document.renderPixels
 			? (pageIndex, options) => document.renderPixels!(pageIndex, options)
 			: undefined,

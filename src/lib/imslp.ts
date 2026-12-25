@@ -12,7 +12,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { get } from 'svelte/store';
 import { settings } from './settingsStore';
-import { findComposer } from './composerDatabase';
+import { foldSearchText } from './searchText';
+import { COMPOSERS, findComposer } from './composerDatabase';
 import { isTauri } from './paths';
 
 export type ImslpSearchHit = {
@@ -105,8 +106,25 @@ export async function searchImslp(
 			'IMSLP search requires the desktop app (network access is handled natively).'
 		);
 	}
-	return cached(searchCache, `${q.toLocaleLowerCase()}:${limit}`, () =>
-		invoke<ImslpSearchHit[]>('imslp_search', { query: q, limit })
+		const folded = foldSearchText(q);
+	const tokens = folded.split(' ');
+	let variant = '';
+	for (let length = tokens.length; length > 0 && !variant; length--) {
+		for (let start = 0; start + length <= tokens.length; start++) {
+			const term = tokens.slice(start, start + length).join(' ');
+			const owners = COMPOSERS.filter((c) => [c.name, ...c.aliases].some((alias) => foldSearchText(alias) === term));
+			if (owners.length !== 1) continue;
+			const accented = [owners[0].name, ...owners[0].aliases].find((alias) =>
+				foldSearchText(alias) === term && alias.normalize('NFD') !== term.normalize('NFD') &&
+				/\p{M}/u.test(alias.normalize('NFD')));
+			if (!accented) continue;
+			variant = [...tokens.slice(0, start), accented, ...tokens.slice(start + length)].join(' ');
+			break;
+		}
+	}
+	const variants = [...new Set([variant, folded].filter((value) => value && value.toLowerCase() !== q.toLowerCase()))];
+	return cached(searchCache, JSON.stringify([q.toLowerCase(), variants, limit]), () =>
+		invoke<ImslpSearchHit[]>('imslp_search', { query: q, limit, variants })
 	);
 }
 

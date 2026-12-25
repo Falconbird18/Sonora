@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { hoverHints } from '../hoverHints';
 	import type { Snippet } from 'svelte';
 
 	type Props = {
@@ -33,7 +34,7 @@
 	class:solid={variant === 'solid'}
 	class:danger={variant === 'danger'}
 	class:sm={size === 'sm'}
-	{title}
+	title={$hoverHints ? title : undefined}
 	aria-label={ariaLabel || undefined}
 	aria-pressed={active || undefined}
 	{disabled}

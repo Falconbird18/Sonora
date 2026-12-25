@@ -1,3 +1,4 @@
+import { foldSearchText } from './searchText';
 import bundled from '../data/composers.json';
 
 export interface ComposerRecord {
@@ -17,13 +18,8 @@ export interface ComposerRecord {
 export let COMPOSERS = bundled as ComposerRecord[];
 
 function normalize(value: string): string {
-	return value
-		.normalize('NFD')
-		.replace(/[\u0300-\u036f]/g, '')
-		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, '');
+	return foldSearchText(value).replace(/ /g, '');
 }
-
 let normalizedRecords = COMPOSERS.map((composer) => ({
 	composer,
 	terms: [composer.name, ...composer.aliases].map(normalize)
@@ -32,13 +28,22 @@ let normalizedRecords = COMPOSERS.map((composer) => ({
 let composersById = new Map(
 	COMPOSERS.map((composer) => [composer.id, composer])
 );
-let composersByTerm = new Map<string, ComposerRecord>();
+let composersByTerm = new Map<string, Set<ComposerRecord>>();
+let composersByDisplayName = new Map<string, ComposerRecord>();
+let composersByFullName = new Map<string, ComposerRecord>();
 function rebuildLookup() {
 	composersById = new Map(COMPOSERS.map((composer) => [composer.id, composer]));
 	composersByTerm = new Map();
+	composersByFullName = new Map();
+	composersByDisplayName = new Map();
 	for (const { composer, terms } of normalizedRecords) {
-		for (const term of [composer.id, ...terms]) {
-			if (!composersByTerm.has(term)) composersByTerm.set(term, composer);
+		composersByFullName.set(normalize(composer.name), composer);
+		composersByDisplayName.set(composer.name, composer);
+		for (const term of terms) {
+			if (!term) continue;
+			const owners = composersByTerm.get(term) ?? new Set<ComposerRecord>();
+			owners.add(composer);
+			composersByTerm.set(term, owners);
 		}
 	}
 }
@@ -57,9 +62,13 @@ export function getComposer(id: string): ComposerRecord | null {
 }
 
 export function findComposer(value: string): ComposerRecord | null {
+	const exact = getComposer(value) ?? composersByDisplayName.get(value);
+	if (exact) return exact;
 	const normalized = normalize(value);
 	if (!normalized) return null;
-	return composersByTerm.get(normalized) ?? null;
+	const owners = composersByTerm.get(normalized);
+	return getComposer(value.trim()) ?? composersByFullName.get(normalized) ??
+		(owners?.size === 1 ? owners.values().next().value ?? null : null);
 }
 
 export function searchComposers(query: string, limit = 8): ComposerRecord[] {
@@ -125,16 +134,21 @@ type CacheMeta = { fetchedAt: number; etag?: string; count: number };
 
 function isValidComposerList(data: unknown): data is ComposerRecord[] {
 	if (!Array.isArray(data) || data.length === 0) return false;
-	const sample = data[0] as Record<string, unknown>;
-	return (
-		typeof sample?.id === 'string' &&
-		typeof sample?.name === 'string' &&
-		Array.isArray(sample?.aliases)
-	);
+	const ids = new Set<string>();
+	return data.every((record) => {
+		if (!record || typeof record.id !== 'string' || !record.id.trim() ||
+			typeof record.name !== 'string' || !record.name.trim() ||
+			!Array.isArray(record.aliases) || !record.aliases.every((alias: unknown) => typeof alias === 'string') ||
+			ids.has(record.id)) return false;
+		ids.add(record.id);
+		return true;
+	});
 }
 
 function applyComposers(list: ComposerRecord[]) {
-	COMPOSERS = list;
+	const records = new Map((bundled as ComposerRecord[]).map((record) => [record.id, record]));
+	for (const record of list) records.set(record.id, record);
+	COMPOSERS = [...records.values()];
 	rebuildIndex();
 }
 
@@ -222,8 +236,7 @@ export async function refreshComposersFromRemote(options?: {
 	// Prefer a still-fresh cache over a network hit
 	if (!force && cached && meta && Date.now() - meta.fetchedAt < CACHE_TTL_MS) {
 		if (
-			cached.length !== COMPOSERS.length ||
-			cached[0]?.id !== COMPOSERS[0]?.id
+			JSON.stringify(cached) !== JSON.stringify(COMPOSERS)
 		) {
 			applyComposers(cached);
 		}

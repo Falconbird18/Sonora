@@ -278,6 +278,15 @@
 
 								<label class="row">
 									<div class="row-copy">
+										<strong>Hover hints</strong>
+										<span>Show hints when using a mouse</span>
+									</div>
+									<Toggle checked={$settings.hoverHints !== false} ariaLabel="Hover hints"
+										onchange={(hoverHints) => settings.update((value) => ({ ...value, hoverHints }))} />
+								</label>
+
+								<label class="row">
+									<div class="row-copy">
 										<strong>Organize after metadata edits</strong>
 										<span
 											>Use your file organization layout when you change a

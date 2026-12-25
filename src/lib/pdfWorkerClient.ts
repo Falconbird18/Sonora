@@ -9,6 +9,7 @@ export function renderingCancelled() {
 type Job = {
 	request: PdfWorkerRequest;
 	priority: number;
+	signal?: AbortSignal;
 	cancelled: boolean;
 	resolve: (result: PdfWorkerResult) => void;
 	reject: (error: Error) => void;
@@ -65,6 +66,7 @@ export class PdfWorkerClient {
 			const job: Job = {
 				request: { ...request, id: ++this.sequence },
 				priority,
+				signal,
 				cancelled: false,
 				resolve,
 				reject,
@@ -74,6 +76,10 @@ export class PdfWorkerClient {
 			this.queue.push(job);
 			this.pump();
 		});
+	}
+	promote(signal: AbortSignal) {
+		for (const job of this.queue)
+			if (job.signal === signal && !job.cancelled) job.priority = 0;
 	}
 	cancelDocument(documentId: string) {
 		for (const job of [...this.queue, ...(this.active ? [this.active] : [])]) {

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { hoverHints } from '../hoverHints';
 	import { onDestroy } from 'svelte';
 	import {
 		Play,
@@ -11,6 +12,7 @@
 		Volume2,
 		VolumeX
 	} from '@lucide/svelte';
+	import TempoDial from './TempoDial.svelte';
 	import ViewerPanel from './ViewerPanel.svelte';
 	let {
 		panel,
@@ -21,7 +23,53 @@
 		onClose: () => void;
 		onStateChange?: (state: { metronome: boolean; tuner: boolean }) => void;
 	} = $props();
-	let volume = $state(0.6);
+		let volume = $state(0.6);
+	let lastVolume = 0.6;
+	let subdivisions = $state(1);
+	let countIn = $state(false);
+	let duration = $state(0);
+	let rampStep = $state(0);
+	let rampBars = $state(4);
+	let targetTempo = $state(120);
+	type Preset = { name: string; bpm: number; beats: number; subdivisions: number; accents: typeof accents };
+	function readPresets(): Preset[] {
+		try {
+			const raw: unknown = JSON.parse(localStorage.getItem('sonora-metronome-presets') || '[]');
+			return Array.isArray(raw) ? raw.filter((p) => p && typeof p.name === 'string' &&
+				Number.isInteger(p.bpm) && p.bpm >= 30 && p.bpm <= 240 &&
+				Number.isInteger(p.beats) && p.beats >= 1 && p.beats <= 12 &&
+				Number.isInteger(p.subdivisions) && p.subdivisions >= 1 && p.subdivisions <= 4 &&
+				p.accents && typeof p.accents === 'object') : [];
+		} catch { return []; }
+	}
+	let presets = $state(readPresets());
+	let presetName = $state('');
+	function savePreset() {
+		const name = presetName.trim();
+		if (!name) return;
+		presets = [...presets.filter((p) => p.name !== name), { name, bpm, beats, subdivisions, accents: { ...accents } }];
+		localStorage.setItem('sonora-metronome-presets', JSON.stringify(presets));
+	}
+	function loadPreset(name: string) {
+		const preset = presets.find((item) => item.name === name);
+		if (!preset) return;
+		setTempo(preset.bpm);
+		beats = preset.beats;
+		subdivisions = preset.subdivisions;
+		accents = { ...preset.accents };
+	}
+	let accents = $state<Record<number, 'strong' | 'normal' | 'silent'>>({});
+	let run = 0;
+	let beatFrame = 0;
+	const onscreen: { time: number; value: number }[] = [];
+	const clicks = new Set<OscillatorNode>();
+	function accent(index: number) {
+		return accents[index] ?? (index === 0 ? 'strong' : 'normal');
+	}
+	function cycleAccent(index: number) {
+		const current = accent(index);
+		accents[index] = current === 'strong' ? 'normal' : current === 'normal' ? 'silent' : 'strong';
+	}
 
 	$effect(() => {
 		onStateChange?.({ metronome: running, tuner: listening });
@@ -42,6 +90,9 @@
 				30,
 				Math.min(240, Math.round((60000 * (taps.length - 1)) / (now - taps[0])))
 			);
+	}
+	function setTempo(value: number) {
+		bpm = Number.isFinite(value) ? Math.max(30, Math.min(240, Math.round(value))) : 80;
 	}
 	let bpm = $state(80),
 		beats = $state(4),
@@ -82,7 +133,12 @@
 	}
 	function stopMetronome() {
 		running = false;
+		run++;
 		clearInterval(timer);
+		cancelAnimationFrame(beatFrame);
+		onscreen.length = 0;
+		for (const click of clicks) { try { click.stop(); } catch {} }
+		clicks.clear();
 		nextBeat = 0;
 		beat = 0;
 	}
@@ -92,35 +148,66 @@
 			return;
 		}
 		running = true;
+		const currentRun = ++run;
 		try {
 			const ctx = await context();
-			if (disposed || !running) return;
-			count = 0;
+			if (disposed || currentRun !== run) return;
+			count = countIn ? -beats : 0;
+			let division = 0;
+			let barBeats = beats;
+			let divisions = subdivisions;
+			let bars = 0;
+			const stopAt = duration > 0 ? ctx.currentTime + duration * 60 : Infinity;
 			nextBeat = ctx.currentTime + 0.03;
-			timer = setInterval(() => {
-				if (nextBeat < ctx.currentTime - 0.2) nextBeat = ctx.currentTime + 0.01;
-				while (nextBeat < ctx.currentTime + 0.08) {
-					const accent = count % beats === 0;
-					const oscillator = ctx.createOscillator(),
-						gain = ctx.createGain();
-					oscillator.frequency.value = accent ? 1200 : 800;
-					gain.gain.setValueAtTime(Math.max(0.0001, 0.3 * volume), nextBeat);
-					gain.gain.exponentialRampToValueAtTime(0.001, nextBeat + 0.045);
-					oscillator.connect(gain);
-					gain.connect(ctx.destination);
-					oscillator.start(nextBeat);
-					oscillator.stop(nextBeat + 0.05);
-					oscillator.onended = () => {
-						oscillator.disconnect();
-						gain.disconnect();
-					};
-					beat = (count % beats) + 1;
-					count++;
-					nextBeat += 60 / Math.max(30, Math.min(240, Number(bpm) || 80));
+			function schedule() {
+				if (ctx.currentTime >= stopAt) { stopMetronome(); return; }
+				if (nextBeat < ctx.currentTime) nextBeat = ctx.currentTime + 0.01;
+				while (nextBeat < Math.min(stopAt, ctx.currentTime + 0.08)) {
+					if (!division && count === 0) barBeats = beats;
+					if (!division) divisions = subdivisions;
+					const index = count < 0 ? count + barBeats : count;
+					const emphasis = division ? 'normal' : count < 0 ? 'strong' : accent(index);
+					if (volume > 0 && emphasis !== 'silent') {
+						const click = ctx.createOscillator();
+						const gain = ctx.createGain();
+						click.type = 'triangle';
+						click.frequency.value = emphasis === 'strong' ? 1350 : division ? 600 : 900;
+						gain.gain.setValueAtTime((division ? 0.11 : 0.24) * volume, nextBeat);
+						gain.gain.exponentialRampToValueAtTime(0.00001, nextBeat + 0.034);
+						click.connect(gain).connect(ctx.destination);
+						clicks.add(click);
+						click.onended = () => {
+							clicks.delete(click);
+							click.disconnect();
+							gain.disconnect();
+						};
+						click.start(nextBeat);
+						click.stop(nextBeat + 0.036);
+					}
+					if (!division) onscreen.push({ time: nextBeat + (ctx.outputLatency || 0), value: index + 1 });
+					nextBeat += 60 / bpm / divisions;
+					if (++division === divisions) {
+						division = 0;
+						count++;
+						if (count >= barBeats) {
+							count = 0;
+							bars++;
+							if (rampStep > 0 && bpm < targetTempo && bars % Math.max(1, rampBars) === 0)
+								setTempo(Math.min(targetTempo, bpm + rampStep));
+						}
+					}
 				}
-			}, 25);
+			}
+			function paintBeat() {
+				while (onscreen[0] && onscreen[0].time <= ctx.currentTime) beat = onscreen.shift()!.value;
+				beatFrame = requestAnimationFrame(paintBeat);
+			}
+			schedule();
+			timer = setInterval(schedule, 25);
+			beatFrame = requestAnimationFrame(paintBeat);
 		} catch {
-			running = false;
+			if (currentRun !== run) return;
+			stopMetronome();
 			status = 'Audio could not start. Try again.';
 		}
 	}
@@ -223,7 +310,7 @@
 	<ViewerPanel title="Metronome" eyebrow="Find your rhythm" {onClose}>
 		<div class="metronome-app">
 			<div class="tempo-orbit" class:playing={running}>
-				<div class="orbit-ring"></div>
+				<TempoDial {bpm} {setTempo} />
 				<span class="tempo-word">{tempoName}</span>
 				<div class="tempo-number">
 					<input
@@ -247,19 +334,13 @@
 				<button
 					class="small-icon"
 					aria-label="Decrease tempo"
-					title="Decrease tempo"
+					title={$hoverHints ? 'Decrease tempo' : undefined}
 					onclick={() => (bpm = Math.max(30, bpm - 1))}
 					><Minus size={16} /></button
-				><input
-					class="tempo-slider"
-					type="range"
-					min="30"
-					max="240"
-					bind:value={bpm}
-					aria-label="Tempo" /><button
+				><span class="tempo-adjust-label">Adjust tempo</span><button
 					class="small-icon"
 					aria-label="Increase tempo"
-					title="Increase tempo"
+					title={$hoverHints ? 'Increase tempo' : undefined}
 					onclick={() => (bpm = Math.min(240, bpm + 1))}
 					><Plus size={16} /></button>
 			</div>
@@ -276,28 +357,58 @@
 						onchange={(e) => {
 							if (e.currentTarget.value) beats = Number(e.currentTarget.value);
 						}}
-						><option value="" disabled>…</option>{#each [1, 5, 7] as n}<option
+						><option value="" disabled>…</option>{#each [1, 5, 7, 8, 9, 10, 11, 12] as n}<option
 								value={n}>{n}</option
 							>{/each}</select>
 				</div>
 			</div>
+			<details class="practice-options">
+				<summary>Practice options</summary>
+				<label>Subdivisions per beat
+					<select bind:value={subdivisions}>
+						{#each [1, 2, 3, 4] as value}<option {value}>{value}</option>{/each}
+					</select>
+				</label>
+				<label><input type="checkbox" bind:checked={countIn} /> One-bar count-in</label>
+				<label>Practice timer (minutes) <input type="number" min="0" max="180" bind:value={duration} /></label>
+				<label>Increase BPM per interval <input type="number" min="0" max="60" bind:value={rampStep} /></label>
+				{#if rampStep > 0}
+					<label>Bars per interval <input type="number" min="1" max="100" bind:value={rampBars} /></label>
+					<label>Target BPM <input type="number" min="30" max="240" bind:value={targetTempo} /></label>
+				{/if}
+				<label>Presets
+					<select onchange={(event) => loadPreset(event.currentTarget.value)}>
+						<option value="">Choose a preset</option>
+						{#each presets as preset (preset.name)}<option value={preset.name}>{preset.name}</option>{/each}
+					</select>
+				</label>
+				<label>Preset name <input maxlength="40" bind:value={presetName} /></label>
+				<button type="button" onclick={savePreset} disabled={!presetName.trim()}>Save preset</button>
+				<div class="accent-controls" role="group" aria-label="Beat accents">
+					{#each Array(beats) as _, index}
+						<button type="button" onclick={() => cycleAccent(index)} aria-label={`Beat ${index + 1}, ${accent(index)}`}>
+							{index + 1} {accent(index) === 'strong' ? '●' : accent(index) === 'silent' ? '×' : '·'}
+						</button>
+					{/each}
+				</div>
+			</details>
 			<div class="transport">
-				<button class="tap-control" onclick={tapTempo} title="Tap tempo"
+				<button class="tap-control" onclick={tapTempo} title={$hoverHints ? 'Tap tempo' : undefined}
 					><Hand size={18} /><span>Tap tempo</span></button
 				><button
 					class="play-control"
 					class:playing={running}
 					onclick={toggleMetronome}
 					aria-label={running ? 'Stop metronome' : 'Start metronome'}
-					title={running ? 'Stop metronome' : 'Start metronome'}
+					title={$hoverHints ? (running ? 'Stop metronome' : 'Start metronome') : undefined}
 					>{#if running}<Square size={19} fill="currentColor" />{:else}<Play
 							size={22}
 							fill="currentColor" />{/if}</button>
 				<div class="volume-control">
 					<button
 						aria-label={volume === 0 ? 'Unmute metronome' : 'Mute metronome'}
-						title={volume === 0 ? 'Unmute' : 'Mute'}
-						onclick={() => (volume = volume === 0 ? 0.6 : 0)}
+						title={$hoverHints ? (volume === 0 ? 'Unmute' : 'Mute') : undefined}
+						onclick={() => { if (volume) { lastVolume = volume; volume = 0; } else volume = lastVolume; }}
 						>{#if volume === 0}<VolumeX size={18} />{:else}<Volume2
 								size={18} />{/if}</button
 					><input
@@ -372,7 +483,7 @@
 				class:listening
 				onclick={toggleTuner}
 				aria-label={listening ? 'Stop tuner' : 'Enable microphone'}
-				title={listening ? 'Stop listening' : 'Start listening'}
+				title={$hoverHints ? (listening ? 'Stop listening' : 'Start listening') : undefined}
 				>{#if listening}<MicOff size={23} />{:else}<Mic
 						size={23} />{/if}</button
 			><span class="mic-label"
@@ -396,6 +507,11 @@
 {/if}
 
 <style>
+	.practice-options { margin-block: 12px; }
+	.practice-options label { display: flex; align-items: center; gap: 8px; margin-block: 8px; }
+	.accent-controls { display: flex; flex-wrap: wrap; gap: 4px; }
+	.accent-controls button { padding: 6px 9px; border-radius: 6px; background: var(--sonora-bg-hover); }
+
 	button,
 	input,
 	select {
@@ -454,19 +570,6 @@
 		margin: 0 auto 24px;
 		isolation: isolate;
 	}
-	.orbit-ring {
-		position: absolute;
-		inset: 0;
-		border-radius: 50%;
-		border: 1px solid var(--sonora-border-strong);
-		box-shadow: inset 0 0 0 8px var(--sonora-bg-hover);
-	}
-	.playing .orbit-ring {
-		border-color: var(--sonora-accent);
-		box-shadow:
-			inset 0 0 0 8px var(--sonora-accent-soft),
-			0 0 36px var(--sonora-accent-soft);
-	}
 	.tempo-word {
 		text-transform: uppercase;
 		letter-spacing: 0.17em;
@@ -475,6 +578,7 @@
 		margin-top: 5px;
 	}
 	.tempo-number {
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
@@ -528,9 +632,9 @@
 		align-items: center;
 		gap: 16px;
 	}
-	.tempo-slider {
+	.tempo-adjust-label {
 		flex: 1;
-		width: 100%;
+		text-align: center;
 	}
 	.small-icon {
 		width: 28px;

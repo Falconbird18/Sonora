@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { db } from './lib/db';
 	import { resolveScoreSource } from './lib/folderSync';
 	import type { ScoreItem, ScoreList } from './lib/types';
@@ -7,6 +7,7 @@
 	import { settings } from './lib/settingsStore';
 
 	let activeScore = $state<ScoreItem | null>(null);
+	let lastLibraryFocus: HTMLElement | null = null;
 	let program = $state<{ list: ScoreList; entryId: string } | null>(null);
 	const programIndex = $derived(
 		program?.list.entries.findIndex((entry) => entry.id === program?.entryId) ??
@@ -87,6 +88,14 @@
 			program = null;
 			programError = '';
 			crash = '';
+			const previous = lastLibraryFocus;
+			lastLibraryFocus = null;
+			void tick().then(() => {
+				if (activeScore) return;
+				const target = previous?.isConnected ? previous :
+					document.querySelector<HTMLElement>('.layer:not(.viewer-layer) .score-open');
+				target?.focus({ preventScroll: true });
+			});
 		};
 		if (typeof document !== 'undefined' && document.fullscreenElement) {
 			void document.exitFullscreen().then(finish).catch(finish);
@@ -117,6 +126,7 @@
 		score: ScoreItem,
 		context?: { listId: string; entryId: string }
 	) {
+		lastLibraryFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		const list = context ? await db.lists.get(context.listId) : undefined;
 		program = list && context ? { list, entryId: context.entryId } : null;
 		programError = '';

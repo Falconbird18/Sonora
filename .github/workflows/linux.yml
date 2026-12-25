@@ -47,6 +47,16 @@ jobs:
       - name: Type check
         run: npm run check
 
+      - name: Frontend regression tests
+        run: |
+          npm run test:library
+          npm run test:practice
+          npm run test:viewer
+          npm run test:pdf
+          npm run test:performance
+          npm run test:handwriting
+          npm run test:dev-css
+
       - name: Build Linux packages
         env:
           NO_STRIP: '1'
