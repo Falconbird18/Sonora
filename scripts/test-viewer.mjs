@@ -110,12 +110,25 @@ vm.runInContext(
 	ts.transpile(handlers, { target: ts.ScriptTarget.ES2022 }),
 	context
 );
-function frame() {
-	now += 16;
+function frame(elapsed = 16) {
+	now += elapsed;
 	const pending = [...frames.values()];
 	frames.clear();
 	pending.forEach((fn) => fn(now));
 }
+function glideDistance(rate) {
+	context.panX = 0;
+	context.panVx = 10;
+	context.panVy = 0;
+	context.startPanMomentum();
+	for (let interval = 0; interval < rate / 2; interval++) frame(1000 / rate);
+	context.stopPanMomentum();
+	return context.panX;
+}
+assert.ok(Math.abs(glideDistance(60) - glideDistance(120)) < 0.01,
+	'Pan momentum travels the same distance at 60 Hz and 120 Hz');
+context.panX = 0;
+
 const wheel = {
 	preventDefault() {},
 	ctrlKey: true,
@@ -420,7 +433,6 @@ const seek = vm.createContext({
 	needsCenter: false,
 	pageTransition: false,
 	seekPreview: 350,
-	previousJump: null,
 	queuedTurns: [1, 1, -1],
 	hasPainted: true,
 	cancelHandwriting() {},

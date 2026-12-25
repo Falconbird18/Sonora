@@ -44,6 +44,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "linux": {
+      "deb": { "depends": ["ghostscript"] },
+      "rpm": { "depends": ["ghostscript"] }
+    },
     "category": "Music",
     "shortDescription": "Sheet music library and score viewer",
     "longDescription": "Sonora is a fast, offline-capable sheet music library and score viewer with annotations.",

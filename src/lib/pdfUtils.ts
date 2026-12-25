@@ -34,6 +34,7 @@ export type PdfDocumentProxy = {
 		pageIndex: number,
 		options?: PdfRenderOptions
 	): Promise<ImageData>;
+	renderNativeBitmap?(pageIndex: number, options?: PdfRenderOptions): Promise<ImageBitmap | null>;
 	promoteRender?(signal: AbortSignal): void;
 	cleanup(): Promise<void>;
 };
@@ -207,11 +208,12 @@ export async function openPdfSource(
 ): Promise<OpenedPdf> {
 	if (source.nativePath && isTauri()) {
 		try {
-			return await openPdfBytes(
-				await readNativePdf(source.nativePath),
-				source.nativePath,
-				{ ...options, transfer: true }
-			);
+			const bytes = await readNativePdf(source.nativePath);
+			const scan = options?.background ? undefined : await import('./nativeScanRaster');
+			const heavyScan = scan?.isHeavyBilevelScan(bytes);
+			const opened = await openPdfBytes(bytes, source.nativePath, { ...options, transfer: true });
+			if (heavyScan) scan?.enableNativeScanRaster(opened.document, source.nativePath);
+			return opened;
 		} catch (error) {
 			console.warn(
 				'Native IPC score read failed; falling back to URL/blob',

@@ -3,6 +3,7 @@ mod microphone_permission;
 mod handwriting;
 mod library_archive;
 mod score_folders;
+mod scan_raster;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -2256,6 +2257,7 @@ pub fn run() {
             score_folder_exists,
             read_score_file,
             read_score_file_binary,
+            scan_raster::raster_local_scan,
             ocr_score_page,
             handwriting::prepare_handwriting_recognizer,
             handwriting::recognize_handwriting_text,

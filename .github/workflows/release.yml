@@ -1,0 +1,51 @@
+name: Publish desktop release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release version
+        run: node -e 'if (process.env.GITHUB_REF_NAME !== "v" + require("./package.json").version) process.exit(1)'
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux.yml
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sonora-*
+          path: installers
+          merge-multiple: true
+      - name: Publish tagged release with installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' installers < <(find installers -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.msi' -o -name '*.exe' \) -print0)
+          for extension in deb rpm AppImage msi exe; do
+            find installers -type f -name "*.$extension" -print -quit | grep -q .
+          done
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [[ -f "$notes" ]]; then
+            gh release create "$GITHUB_REF_NAME" "${installers[@]}" --verify-tag --title "Sonora ${GITHUB_REF_NAME#v}" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" "${installers[@]}" --verify-tag --title "Sonora ${GITHUB_REF_NAME#v}" --generate-notes
+          fi

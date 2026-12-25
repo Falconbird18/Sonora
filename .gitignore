@@ -28,3 +28,6 @@ src-tauri/Cargo.lock
 
 # Generated live IMSLP browser proof
 tests/ui/live-imslp.local.json
+
+# Locally supplied score benchmarks
+/benchmarks/*.pdf

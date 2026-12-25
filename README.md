@@ -131,3 +131,13 @@ inference respectively. Run `npm run test:handwriting` and
 Native builds now require Rust 1.92 or newer. ONNX Runtime is linked into the
 app during the native build. See [benchmarks and training instructions](benchmarks/handwriting/README.md)
 and [model attribution](public/handwriting/MODEL-NOTICES.md).
+
+### Oversized scanned scores
+
+Sonora automatically uses Ghostscript for oversized bilevel scans opened
+from a desktop library folder. The Debian and RPM packages install Ghostscript
+as a dependency. On Windows, Sonora detects the standard Ghostscript
+installation or `gswin64c` on PATH. AppImage and local development builds use
+`gs` on PATH. PDFium handles scans when Ghostscript is unavailable.
+The desktop renderer preserves the original PDF and samples up to 4× before
+drawing at display resolution.

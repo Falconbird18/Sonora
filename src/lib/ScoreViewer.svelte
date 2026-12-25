@@ -41,6 +41,7 @@
 		ArrowUpRight,
 		Bookmark,
 		BookmarkCheck,
+		ChevronDown,
 		ChevronLeft,
 		ChevronRight,
 		Columns2,
@@ -132,7 +133,7 @@
 		heightPx: number;
 		canvasW: number;
 		canvasH: number;
-		offscreen: HTMLCanvasElement | ImageData;
+		offscreen: HTMLCanvasElement | ImageData | ImageBitmap;
 	};
 
 	let pdf = $state<PdfDocumentProxy | null>(null);
@@ -193,31 +194,20 @@
 	let searchStatus = $state('');
 	let searchRequest = 0;
 	const pdfText = new Map<number, string>();
-	let previousJump = $state<number | null>(null);
 	let rehearsalMarks = $state<NonNullable<ScoreItem['rehearsalMarks']>>([]);
-	let markName = $state('');
 	let markError = $state('');
 	let savingMark = $state(false);
-	async function updateMarks(remove?: number) {
-		if (savingMark || !pdf) return;
-		const name = markName.trim();
-		if (remove === undefined && !name) return;
-		if (remove === undefined && rehearsalMarks.some((mark) => mark.name.toLowerCase() === name.toLowerCase())) {
-			markError = 'A rehearsal mark already uses that name.';
-			return;
-		}
-		const next = remove === undefined
-			? [...$state.snapshot(rehearsalMarks), { name, page }]
-			: $state.snapshot(rehearsalMarks).filter((_, index) => index !== remove);
+	async function removeMark(index: number) {
+		if (savingMark) return;
+		const next = $state.snapshot(rehearsalMarks).filter((_, i) => i !== index);
 		savingMark = true;
 		markError = '';
 		try {
 			if (!(await db.scores.update(score.id, { rehearsalMarks: next })))
 				throw Error('Score was removed');
 			rehearsalMarks = next;
-			markName = '';
 		} catch {
-			markError = 'Could not save rehearsal marks.';
+			markError = 'Could not remove rehearsal mark.';
 		} finally {
 			savingMark = false;
 		}
@@ -372,11 +362,11 @@
 	const MAX_PAGE_CACHE = 20;
 	// RGBA canvases: bound backing storage as well as the number of pages.
 	const MAX_CACHE_PIXELS = 48_000_000;
-	function releaseBitmap(image: HTMLCanvasElement | ImageData) {
+	function releaseBitmap(image: HTMLCanvasElement | ImageData | ImageBitmap) {
 		if (image instanceof HTMLCanvasElement) {
 			image.width = 0;
 			image.height = 0;
-		}
+		} else if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) image.close();
 	}
 	function touchCache(key: string, bmp: PageBitmap) {
 		if (pageCache.has(key)) pageCache.delete(key);
@@ -965,9 +955,9 @@
 			fit === 'width'
 				? availableWidth / base.width
 				: Math.min(availableWidth / base.width, availableHeight / base.height);
-		const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+		const dpr = window.devicePixelRatio || 1;
 		const area = Math.max(1, base.width * base.height);
-		const safeScale = Math.sqrt(MAX_CANVAS_PIXELS / (area * dpr * dpr));
+		const safeScale = Math.sqrt(MAX_CANVAS_PIXELS / (area * dpr * dpr)) * 0.999;
 		// Bitmap resolution tracks the logical zoom so it stays sharp after settle.
 		const renderScale = scoreRasterScale(fitScale, zoom, safeScale);
 		const layoutScale = Math.max(0.18, Math.min(2.4, fitScale));
@@ -1033,27 +1023,24 @@
 		if (canvasW * canvasH > MAX_CANVAS_PIXELS)
 			throw new Error('Canvas exceeds safe pixel budget');
 
-		// Worker-transferred ImageBitmaps can contain another page's pixels in
-		// WebKit. Cache a pixel buffer owned by each page.
-		let offscreen: HTMLCanvasElement | ImageData | undefined;
+		// PDFium's worker returns page-owned pixels for WebKit. The native PNG is
+		// decoded on this thread and can be drawn without an RGBA readback.
+		let offscreen: HTMLCanvasElement | ImageData | ImageBitmap | undefined;
 		let task: PdfRenderTask;
-		if (pdf?.renderPixels) {
+		const rasterDocument = pdf;
+		if (rasterDocument?.renderPixels) {
 			const controller = new AbortController();
+			const options = { scale: renderScale * dpr, priority, signal: controller.signal };
 			task = {
-				promise: pdf
-					.renderPixels(number - 1, {
-						scale: renderScale * dpr,
-						priority,
-						signal: controller.signal
-					})
-					.then((image) => {
-						offscreen = image;
-					}),
+				promise: (async () => {
+					offscreen = (await rasterDocument.renderNativeBitmap?.(number - 1, options)) ??
+						await rasterDocument.renderPixels!(number - 1, options);
+				})(),
 				cancel() {
 					controller.abort();
 				},
 				promote() {
-					pdf?.promoteRender?.(controller.signal);
+					rasterDocument.promoteRender?.(controller.signal);
 				}
 			};
 		} else {
@@ -1114,6 +1101,7 @@
 
 			const needsCopy = pdfCanvas.width !== bmp.canvasW || pdfCanvas.height !== bmp.canvasH ||
 				paintedRaster.get(pdfCanvas)?.deref() !== bmp.offscreen;
+			pdfCanvas.dataset.renderedPage = String(bmp.number);
 			pdfCanvas.style.width = `${bmp.widthPx}px`;
 			pdfCanvas.style.height = `${bmp.heightPx}px`;
 			if (needsCopy && bmp.offscreen) {
@@ -1127,11 +1115,15 @@
 				if (typeof WeakRef !== 'undefined') paintedRaster.set(pdfCanvas, new WeakRef(bmp.offscreen));
 			}
 
+			const previousPage = visiblePages[index];
+			const hasInk = Boolean(strokes[bmp.number]?.length || stamps[bmp.number]?.length || notes[bmp.number]?.length);
+			const hadInk = Boolean(strokes[previousPage]?.length || stamps[previousPage]?.length || notes[previousPage]?.length);
 			if (inkCanvas.width !== bmp.canvasW) inkCanvas.width = bmp.canvasW;
 			if (inkCanvas.height !== bmp.canvasH) inkCanvas.height = bmp.canvasH;
 			inkCanvas.style.width = `${bmp.widthPx}px`;
 			inkCanvas.style.height = `${bmp.heightPx}px`;
-			redraw(bmp.number, inkCanvas);
+			// Untouched pages need the hit surface, but no backing context or redraw.
+			if (hasInk || hadInk || drawing || draggingAnnot) redraw(bmp.number, inkCanvas);
 		}
 		if (
 			bitmaps.length === 1 &&
@@ -1181,7 +1173,10 @@
 		prefetchTimer = setTimeout(() => {
 			if (!pdf || !host || closed) return;
 			const step = dual ? 2 : 1;
-			const upcoming = [step, -step, step * 2, -step * 2, step * 3].flatMap(
+			const offsets = pdf.renderNativeBitmap
+				? [step, -step, step * 2]
+				: [step, -step, step * 2, -step * 2, step * 3];
+			const upcoming = offsets.flatMap(
 				(offset) => {
 					const start = visiblePages[0] + offset;
 					return dual ? [start, start + 1] : [start];
@@ -2218,7 +2213,6 @@
 		pageInput = String(number);
 		if (!animate) queuedTurns.length = 0;
 		if (number === page) return;
-		if (!animate) previousJump = page;
 		cancelHandwriting();
 		cancelViewGesture();
 		clearTimeout(zoomTimer);
@@ -2285,18 +2279,21 @@
 		const friction = 0.94;
 		const minV = 0.12;
 		const tick = (now: number) => {
-			const elapsed = Math.min(32, now - lastTime) / 16;
+			const elapsed = Math.max(0, Math.min(48, now - lastTime)) / (1000 / 60);
 			lastTime = now;
-			panVx *= friction ** elapsed;
-			panVy *= friction ** elapsed;
+			const decay = friction ** elapsed;
+			// Integrate the same exponential curve at every refresh rate.
+			const distance = (1 - decay) / -Math.log(friction);
+			panX += panVx * distance;
+			panY += panVy * distance;
+			panVx *= decay;
+			panVy *= decay;
 			if (Math.hypot(panVx, panVy) < minV) {
 				panMomentumRaf = 0;
 				panVx = 0;
 				panVy = 0;
 				return;
 			}
-			panX += panVx * elapsed;
-			panY += panVy * elapsed;
 			panMomentumRaf = requestAnimationFrame(tick);
 		};
 		panMomentumRaf = requestAnimationFrame(tick);
@@ -2465,7 +2462,7 @@
 			pointerId: event.pointerId,
 			lastX: event.clientX,
 			lastY: event.clientY,
-			lastT: performance.now()
+			lastT: event.timeStamp || performance.now()
 		};
 		panVx = 0;
 		panVy = 0;
@@ -2502,24 +2499,25 @@
 			(event.pointerType === 'touch' ? 12 : 5)
 		)
 			panMoved = true;
-		const dt = Math.max(8, now - panDrag.lastT);
+		const dt = Math.max(1, event.timeStamp - panDrag.lastT || now - panDrag.lastT);
 		const dx = event.clientX - panDrag.lastX;
 		const dy = event.clientY - panDrag.lastY;
 		pendingPanX += dx;
 		pendingPanY += dy;
 		if (!panRaf) panRaf = requestAnimationFrame(flushPan);
 		// velocity in px per frame (~16ms)
-		const scale = 16 / dt;
-		panVx = dx * scale;
-		panVy = dy * scale;
+		const scale = (1000 / 60) / dt;
+		const weight = 1 - Math.exp(-dt / 24);
+		panVx += (dx * scale - panVx) * weight;
+		panVy += (dy * scale - panVy) * weight;
 		panDrag.lastX = event.clientX;
 		panDrag.lastY = event.clientY;
-		panDrag.lastT = now;
+		panDrag.lastT = event.timeStamp || now;
 	}
 
 	function onWorkspacePointerUp(event: PointerEvent) {
 		if (!panDrag || event.pointerId !== panDrag.pointerId) return;
-		const stale = performance.now() - panDrag.lastT > 80;
+		const stale = (event.timeStamp || performance.now()) - panDrag.lastT > 80;
 		const distance = Math.hypot(
 			event.clientX - panStartX,
 			event.clientY - panStartY
@@ -2702,9 +2700,11 @@
 					class="page-number"
 					aria-label="Page number"
 					inputmode="numeric"
-					bind:value={pageInput}
+					value={seekPreview === null ? pageInput : String(seekPreview)}
+					oninput={(event) => (pageInput = event.currentTarget.value)}
 					onkeydown={(e) => e.key === 'Enter' && goToPage()}
 					onblur={goToPage} />
+				<span class="page-total">/ {pdf?.numPages ?? score.totalPages}</span>
 				<button
 					class="seek-toggle"
 					type="button"
@@ -2714,17 +2714,9 @@
 					aria-controls="score-seek-panel"
 					title={$hoverHints ? 'Seek through score' : undefined}
 					disabled={!pdf || pdf.numPages <= 1}
-					onclick={() => void toggleSeek()}>/ {pdf?.numPages ?? score.totalPages}</button>
+					onclick={() => void toggleSeek()}><span>Seek</span><ChevronDown size={14} /></button>
 				{#if seekOpen && pdf}
 					<div id="score-seek-panel" class="seek-panel" role="group" aria-label="Jump to page">
-						{#if previousJump !== null}
-							<button class="text-button" onclick={() => { if (previousJump !== null) navigateToPage(previousJump); closeSeek(); }}>Back to page {previousJump}</button>
-						{/if}
-						<div class="seek-actions">
-							<button type="button" onclick={() => { navigateToPage(1); closeSeek(); }}>First page</button>
-							<span>Page {seekPreview ?? page} of {pdf.numPages}</span>
-							<button type="button" onclick={() => { navigateToPage(pdf!.numPages); closeSeek(); }}>Last page</button>
-						</div>
 						<input
 							type="range"
 							aria-label="Seek to page"
@@ -2743,16 +2735,12 @@
 								}
 							}}
 							onchange={(event) => { if (seekOpen) navigateToPage(event.currentTarget.valueAsNumber); }} />
-						<form class="rehearsal-mark-form" onsubmit={(event) => { event.preventDefault(); void updateMarks(); }}>
-							<input aria-label="Rehearsal mark name" placeholder="Name this page" bind:value={markName} maxlength="80" />
-							<button type="submit" class="text-button" disabled={savingMark || !markName.trim()}>Add mark</button>
-						</form>
 						{#each rehearsalMarks as mark, index}
 							<div class="seek-actions">
 								<button type="button" disabled={mark.page > pdf.numPages}
 									onclick={() => { navigateToPage(mark.page); closeSeek(); }}>{mark.name} · {mark.page}</button>
 								<button type="button" disabled={savingMark} aria-label={`Remove rehearsal mark ${mark.name}`}
-									onclick={() => void updateMarks(index)}>×</button>
+									onclick={() => void removeMark(index)}>×</button>
 							</div>
 						{/each}
 						{#if markError}<p role="alert">{markError}</p>{/if}
@@ -3644,7 +3632,6 @@
 		position: relative;
 		justify-content: center;
 	}
-	@media (max-width: 900px) { .page-controls .endpoint { display: none; } }
 	.seek-toggle,
 	.seek-actions button {
 		color: var(--sonora-text-muted);
@@ -3656,13 +3643,20 @@
 		cursor: pointer;
 	}
 	.seek-toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 3px;
 		min-height: 34px;
-		padding: 0 5px;
+		padding: 0 7px;
+		border: 1px solid var(--sonora-border-strong);
+		color: var(--sonora-text);
 		white-space: nowrap;
 	}
 	.seek-toggle:disabled {
 		cursor: default;
 	}
+	.seek-toggle[aria-expanded="true"],
 	.seek-toggle:not(:disabled):hover,
 	.seek-actions button:hover {
 		background: var(--sonora-bg-hover);
@@ -3690,8 +3684,6 @@
 	.seek-actions button {
 		min-height: 30px;
 	}
-	.rehearsal-mark-form { display: flex; gap: 6px; align-items: center; }
-	.rehearsal-mark-form input { min-width: 0; flex: 1; padding: 6px; }
 	.seek-panel input[type="range"] {
 		display: block;
 		width: 100%;
@@ -3813,10 +3805,6 @@
 	.pages.dual {
 		gap: 0;
 	}
-	.pages.transitioning .page-shell {
-		opacity: 0.72;
-		transition: opacity 90ms ease;
-	}
 	.pages.dual .page-shell {
 		box-shadow: 0 18px 55px rgba(0, 0, 0, 0.42);
 	}
@@ -3855,7 +3843,6 @@
 		flex: 0 0 auto;
 		background: #fff;
 		box-shadow: 0 18px 55px rgba(0, 0, 0, 0.42);
-		will-change: opacity, transform;
 		transition: opacity 140ms ease;
 	}
 	.page-shell[hidden] {

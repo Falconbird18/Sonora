@@ -17,3 +17,18 @@ Open `/tests/ui/folders-regression.html` on the review server. It uses a unique 
 The library now displays explicit folders and scores. Existing work metadata remains compatible with imports, but no longer determines folder membership after migration. Folders and scores share the 60-item library pagination budget.
 
 Open `/tests/ui/folder-interactions.html` for automated browser UI checks. The fixture mocks native disk commands and verifies All Scores/Folders navigation, grid and list folders, selection without layout shifts, creating an empty folder without selection, dragging folders into folders, dragging rows onto the home breadcrumb to move them back to the root, and preserving score membership. Native filesystem operations (including sidecar preservation, cycles and collision handling) are covered by `cargo test --lib score_folders --offline`.
+
+## Fauré Requiem rendering
+
+The Requiem fixture is supplied locally and should stay out of Git. Open
+`/tests/ui/requiem-performance.html?pdf=/benchmarks/<encoded-local-filename>.pdf`
+on the review server to time the PDFium path. The fixture expects the 121-page
+Requiem scan. The optional `nativeBridge` parameter accepts a loopback test
+endpoint for the native renderer and verifies the timings against the viewer
+targets. Run `node scripts/bench-requiem-bridge.mjs /path/to/local.pdf 5173 5186`
+and append `&nativeBridge=http%3A%2F%2F127.0.0.1%3A5186&runs=30` to the fixture
+URL to exercise that path with 30 warm runs and a separate cold open. Results and measurement details are in [the Requiem benchmark](../../benchmarks/requiem-rendering.json).
+
+For the native raster timings, install Ghostscript and run the ignored
+`scan_raster::tests::local_scan_benchmark` Rust test with
+`SONORA_SCAN_BENCHMARK` pointing to the local PDF.

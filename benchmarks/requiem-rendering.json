@@ -1,0 +1,69 @@
+{
+  "fixture": {
+    "title": "Fauré Requiem complete score",
+    "pages": 121,
+    "bytes": 20519264,
+    "source": "User-supplied local PDF. Excluded from the results file."
+  },
+  "environment": "Linux, headless Chrome, 1280 by 820 fixture, warm PDFium engine, local file bytes. Candidate calls Ghostscript over a loopback IPC test bridge.",
+  "before": {
+    "runs": 8,
+    "warmOpenP95Ms": 1204.4,
+    "nextTurnP95Ms": 649.8,
+    "uncachedJumpP95Ms": 1707,
+    "panFrameP95Ms": 16.8
+  },
+  "after": {
+    "runs": 30,
+    "coldOpenMs": 373.7,
+    "warmOpenP95Ms": 149.4,
+    "cachedTurnP95Ms": 16.7,
+    "uncachedJumpP95Ms": 116.8,
+    "panFrameP95Ms": 16.8,
+    "panFramesOver33Ms": 0,
+    "panSamples": 900,
+    "nativeRasters": 147
+  },
+  "targetsMs": {
+    "coldOpen": 750,
+    "warmOpenP95": 250,
+    "cachedSingleTurnP95": 33,
+    "uncachedJumpP95": 150,
+    "panFrameP95": 18
+  },
+  "nativeRasterOnlyMs": {
+    "samples": 8,
+    "minimum": 52.8,
+    "maximum": 74.1
+  },
+  "notes": "Baseline jump detection sampled pixels and baseline turn timing waited for the transition flag. The candidate records the committed canvas page. Baseline next-page work was still in flight after the fixed prefetch wait, so it was not a cache-hit run. Headless frame intervals do not measure physical touch latency or native compositor smoothness. Cold-open timing is a single measurement. Two intermediate 30-run implementations missed one or more metrics before the final changes.",
+  "quality": {
+    "method": "Grayscale RMS pixel error against a force-interpolated Ghostscript reference at the same dimensions. Lower is better.",
+    "pages": [
+      {
+        "page": 79,
+        "dimensions": "571x752",
+        "previous": 19.7,
+        "release": 10.43
+      },
+      {
+        "page": 80,
+        "dimensions": "571x752",
+        "previous": 18.98,
+        "release": 9.76
+      },
+      {
+        "page": 79,
+        "dimensions": "1400x1846",
+        "previous": 12.31,
+        "release": 8.15
+      },
+      {
+        "page": 80,
+        "dimensions": "1400x1846",
+        "previous": 18.23,
+        "release": 15.56
+      }
+    ]
+  }
+}

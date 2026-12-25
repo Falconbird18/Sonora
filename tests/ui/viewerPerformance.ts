@@ -305,15 +305,22 @@ try {
 	}
 
 	phase = 'seek draft and commit';
-	app.querySelector<HTMLButtonElement>('[aria-label="Seek through score"]')!.click();
+	const seek = app.querySelector<HTMLButtonElement>('[aria-label="Seek through score"]')!;
+	if (seek.textContent?.trim() !== 'Seek') throw Error('Seek button has no visible label');
+	seek.click();
 	await tick();
 	const range = app.querySelector<HTMLInputElement>('[aria-label="Seek to page"]')!;
+	const seeker = app.querySelector('#score-seek-panel')!;
+	if (seeker.querySelectorAll('input, button').length !== 1 || seeker.textContent?.trim())
+		throw Error('Seek dropdown without saved marks should contain only the slider');
 	const previouslyRendered = readPdfFixturePage(app.querySelector<HTMLCanvasElement>('.pdf-canvas')!);
 	for (let number = 1; number <= pageCount; number++) {
 		range.value = String(number);
 		range.dispatchEvent(new Event('input', { bubbles: true }));
 		await tick();
 	}
+	if (app.querySelector<HTMLInputElement>('[aria-label="Page number"]')?.value !== String(pageCount))
+		throw Error('Dragging the slider did not update the toolbar page preview');
 	if (readPdfFixturePage(app.querySelector<HTMLCanvasElement>('.pdf-canvas')!) !== previouslyRendered)
 		throw Error('Dragging the slider changed the displayed page before release');
 	range.dispatchEvent(new Event('change', { bubbles: true }));
